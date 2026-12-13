@@ -1,0 +1,1387 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HopGuard v1.0.0 | SamNet Technologies</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: rgba(17, 24, 39, 0.78);
+      --card-solid: #111827;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(34, 211, 238, 0.35);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #22d3ee;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+      --violet: #a78bfa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--sans);
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(ellipse 80% 50% at 15% -10%, rgba(34, 211, 238, 0.14), transparent),
+        radial-gradient(ellipse 60% 45% at 88% 0%, rgba(16, 185, 129, 0.10), transparent);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.45;
+    }
+
+    .container {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px 22px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .glass {
+      background: var(--card);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
+    }
+
+    /* Header */
+    .header {
+      padding: 16px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      border-color: var(--border-strong);
+    }
+
+    .brand-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .brand-title {
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 10px var(--emerald);
+      display: inline-block;
+    }
+
+    .brand-dot.offline {
+      background: var(--rose);
+      box-shadow: 0 0 10px var(--rose);
+    }
+
+    .badge {
+      font-size: 0.74rem;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.72);
+      color: var(--muted);
+      letter-spacing: 0.03em;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .badge.samnet {
+      color: var(--cyan);
+      border-color: rgba(34, 211, 238, 0.35);
+      background: rgba(34, 211, 238, 0.08);
+    }
+
+    .badge.role-entry {
+      color: var(--cyan);
+      border-color: rgba(34, 211, 238, 0.45);
+      background: rgba(34, 211, 238, 0.14);
+      text-transform: uppercase;
+    }
+
+    .badge.role-exit {
+      color: var(--emerald);
+      border-color: rgba(16, 185, 129, 0.45);
+      background: rgba(16, 185, 129, 0.14);
+      text-transform: uppercase;
+    }
+
+    .badge.mode-direct {
+      font-family: var(--mono);
+      color: var(--cyan);
+      border-color: rgba(34, 211, 238, 0.35);
+      background: rgba(34, 211, 238, 0.09);
+      text-transform: uppercase;
+    }
+
+    .badge.mode-reverse {
+      font-family: var(--mono);
+      color: var(--violet);
+      border-color: rgba(167, 139, 250, 0.52);
+      background: rgba(167, 139, 250, 0.16);
+      box-shadow: 0 0 12px rgba(167, 139, 250, 0.18);
+      text-transform: uppercase;
+    }
+
+    .pill-transport {
+      font-family: var(--mono);
+      font-size: 0.77rem;
+      font-weight: 600;
+      padding: 4px 11px;
+      border-radius: 999px;
+      color: var(--emerald);
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.38);
+    }
+
+    .pill-hop {
+      font-family: var(--mono);
+      font-size: 0.77rem;
+      font-weight: 600;
+      padding: 4px 11px;
+      border-radius: 999px;
+      color: var(--amber);
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+    }
+
+    .pill-socks5 {
+      font-family: var(--mono);
+      font-size: 0.77rem;
+      font-weight: 600;
+      padding: 4px 11px;
+      border-radius: 999px;
+      color: var(--violet);
+      background: rgba(167, 139, 250, 0.14);
+      border: 1px solid rgba(167, 139, 250, 0.44);
+    }
+
+    .pill-exit {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      color: var(--emerald);
+      background: rgba(16, 185, 129, 0.11);
+      border: 1px solid rgba(16, 185, 129, 0.32);
+    }
+
+    .pill-backup {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      color: var(--cyan);
+      background: rgba(34, 211, 238, 0.10);
+      border: 1px solid rgba(34, 211, 238, 0.28);
+    }
+
+    .pill-auth {
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: var(--emerald);
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.38);
+      margin-left: 5px;
+    }
+
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    .uptime-text {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 9px;
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.85);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      transform: translateY(-1px);
+      border-color: var(--cyan);
+      background: rgba(30, 41, 59, 1);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-cyan {
+      border-color: rgba(34, 211, 238, 0.45);
+      background: rgba(34, 211, 238, 0.12);
+      color: var(--cyan);
+    }
+
+    .btn-amber {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.12);
+      color: var(--amber);
+    }
+
+    .btn-emerald {
+      border-color: rgba(16, 185, 129, 0.45);
+      background: rgba(16, 185, 129, 0.12);
+      color: var(--emerald);
+    }
+
+    .btn-indigo {
+      border-color: rgba(129, 140, 248, 0.45);
+      background: rgba(129, 140, 248, 0.12);
+      color: #a5b4fc;
+    }
+
+    .btn-active-tag {
+      border-color: rgba(16, 185, 129, 0.45);
+      background: rgba(16, 185, 129, 0.14);
+      color: var(--emerald);
+    }
+
+    .btn-sm {
+      padding: 4px 10px;
+      font-size: 0.74rem;
+      border-radius: 7px;
+    }
+
+    .offline-banner {
+      display: none;
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid rgba(244, 63, 94, 0.45);
+      background: rgba(244, 63, 94, 0.12);
+      color: #fecdd3;
+      font-size: 0.86rem;
+      font-weight: 500;
+    }
+
+    .offline-banner.visible { display: block; }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .kpi-card {
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .kpi-value {
+      font-family: var(--mono);
+      font-size: 1.22rem;
+      font-weight: 700;
+      color: #f8fafc;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .kpi-sub {
+      font-size: 0.74rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    /* Main Layout */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 16px;
+    }
+
+    .grid-2-equal {
+      display: grid;
+      grid-template-columns: 1fr 1.25fr;
+      gap: 16px;
+    }
+
+    .panel {
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .panel-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .panel-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .panel-title {
+      font-size: 0.92rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      color: var(--cyan);
+      text-transform: uppercase;
+    }
+
+    .panel-title.emerald { color: var(--emerald); }
+    .panel-title.amber { color: var(--amber); }
+
+    /* Table */
+    .table-wrap { overflow-x: auto; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.83rem;
+    }
+
+    th {
+      text-align: left;
+      padding: 8px 10px;
+      color: var(--muted);
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 10px 10px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+      font-family: var(--mono);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+
+    tr.active-row {
+      background: rgba(34, 211, 238, 0.08);
+    }
+
+    tr.active-row td:first-child {
+      box-shadow: inset 3px 0 0 var(--cyan);
+    }
+
+    tr.socks5-row {
+      background: rgba(167, 139, 250, 0.07);
+    }
+
+    tr.socks5-row td:first-child {
+      box-shadow: inset 3px 0 0 var(--violet);
+    }
+
+    .state-pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+    }
+
+    .state-ok {
+      color: var(--emerald);
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+
+    .state-down {
+      color: var(--rose);
+      background: rgba(244, 63, 94, 0.14);
+      border: 1px solid rgba(244, 63, 94, 0.35);
+    }
+
+    .cutoff-warn {
+      color: var(--amber);
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 0.74rem;
+      font-weight: 700;
+    }
+
+    .score-cell {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .score-bar {
+      width: 68px;
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.16);
+      overflow: hidden;
+    }
+
+    .score-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    /* Sparklines */
+    .spark-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .spark-box {
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+
+    .spark-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 8px;
+      font-size: 0.78rem;
+    }
+
+    .spark-label { color: var(--muted); font-weight: 600; }
+    .spark-stat { font-family: var(--mono); font-weight: 700; color: var(--text); }
+
+    svg.sparkline {
+      width: 100%;
+      height: 82px;
+      display: block;
+    }
+
+    .legend {
+      display: flex;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+    }
+
+    /* Event Log */
+    .event-list {
+      list-style: none;
+      max-height: 260px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+    }
+
+    .event-item {
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid rgba(148, 163, 184, 0.10);
+      word-break: break-word;
+    }
+
+    .event-err { border-left: 3px solid var(--rose); color: #fecdd3; }
+    .event-warn { border-left: 3px solid var(--amber); color: #fde68a; }
+    .event-ok { border-left: 3px solid var(--emerald); color: #a7f3d0; }
+    .event-info { border-left: 3px solid var(--cyan); color: var(--text); }
+
+    .empty-msg {
+      color: var(--muted);
+      font-size: 0.82rem;
+      padding: 12px 2px;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      z-index: 50;
+      padding: 11px 16px;
+      border-radius: 10px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      background: rgba(17, 24, 39, 0.95);
+      border: 1px solid var(--emerald);
+      color: var(--emerald);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .toast.error {
+      border-color: var(--rose);
+      color: var(--rose);
+    }
+
+    @media (max-width: 1220px) {
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 1080px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .grid-2-equal { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="glass header">
+      <div class="brand-group">
+        <div class="brand-title">
+          <span id="live-dot" class="brand-dot offline"></span>
+          HopGuard v1.0.0
+        </div>
+        <span class="badge samnet">SamNet Technologies</span>
+        <span id="role-badge" class="badge">---</span>
+        <span id="mode-badge" class="badge" style="display:none;">---</span>
+        <span id="active-pill" class="pill-transport">active: ---</span>
+        <span id="hop-badge" class="pill-hop" style="display:none;">hop: :---</span>
+        <span id="socks5-badge" class="pill-socks5" style="display:none;">SOCKS5 :---</span>
+        <span id="uptime-text" class="uptime-text">up 0h 00m 00s</span>
+      </div>
+      <div class="actions">
+        <button id="btn-probe" class="btn btn-cyan" type="button">Probe All</button>
+        <button id="btn-switch" class="btn btn-amber" type="button">Force Switch</button>
+        <button id="btn-rotate" class="btn btn-indigo" type="button">Rotate Pool</button>
+        <button id="btn-token" class="btn btn-emerald" type="button">Copy Pairing Token</button>
+      </div>
+    </header>
+
+    <div id="offline-banner" class="offline-banner">
+      Connecting to HopGuard daemon (/status)...
+    </div>
+
+    <section class="kpi-grid">
+      <div class="glass kpi-card">
+        <span class="kpi-label">Active Transport &amp; Node</span>
+        <span id="kpi-transport" class="kpi-value" style="color: var(--cyan);">---</span>
+        <span id="kpi-port" class="kpi-sub">port: -</span>
+        <div id="kpi-exits" class="pill-row"></div>
+      </div>
+      <div class="glass kpi-card">
+        <span class="kpi-label">P50 / P95 RTT</span>
+        <span id="kpi-rtt" class="kpi-value">0.0 / 0.0 ms</span>
+        <span id="kpi-probes" class="kpi-sub">probes: 0 ok / 0 fail</span>
+      </div>
+      <div class="glass kpi-card">
+        <span class="kpi-label">Active / Total Conns</span>
+        <span id="kpi-conns" class="kpi-value" style="color: var(--emerald);">0 / 0</span>
+        <span id="kpi-conns-sub" class="kpi-sub">multiplexed streams</span>
+      </div>
+      <div class="glass kpi-card">
+        <span class="kpi-label">TX / RX Total</span>
+        <span id="kpi-traffic" class="kpi-value">0 B / 0 B</span>
+        <span id="kpi-rates" class="kpi-sub">rate: 0 / 0 KB/s</span>
+      </div>
+      <div class="glass kpi-card">
+        <span class="kpi-label">Pool Health</span>
+        <span id="kpi-pool" class="kpi-value" style="color: var(--muted);">0 / 0</span>
+        <span id="kpi-pool-sub" class="kpi-sub">healthy sessions</span>
+      </div>
+      <div class="glass kpi-card">
+        <span class="kpi-label">Failovers</span>
+        <span id="kpi-failovers" class="kpi-value" style="color: var(--amber);">0</span>
+        <span class="kpi-sub">auto-healing switches</span>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="glass panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Transport Health Matrix</h2>
+          <div class="panel-meta">
+            <span id="matrix-exits" class="panel-meta"></span>
+            <span id="transport-count" class="badge">0 endpoints</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Transport</th>
+                <th>Port</th>
+                <th>State</th>
+                <th>Score</th>
+                <th>P50 / P95</th>
+                <th>Throughput</th>
+                <th>Cutoff</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="transport-tbody">
+              <tr><td colspan="8" class="empty-msg">Waiting for probe telemetry...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="glass panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Live Telemetry Sparklines</h2>
+          <span class="badge">40-sample window</span>
+        </div>
+        <div class="spark-stack">
+          <div class="spark-box">
+            <div class="spark-meta">
+              <span class="spark-label">RTT History (ms)</span>
+              <span id="rtt-stat" class="spark-stat" style="color: var(--cyan);">-- ms</span>
+            </div>
+            <svg id="svg-rtt" class="sparkline" viewBox="0 0 400 82" preserveAspectRatio="none"></svg>
+          </div>
+          <div class="spark-box">
+            <div class="spark-meta">
+              <span class="spark-label">Throughput TX / RX (KB/s)</span>
+              <div class="legend">
+                <span id="tx-stat" style="color: var(--emerald);">TX: 0 KB/s</span>
+                <span id="rx-stat" style="color: var(--cyan);">RX: 0 KB/s</span>
+              </div>
+            </div>
+            <svg id="svg-rate" class="sparkline" viewBox="0 0 400 82" preserveAspectRatio="none"></svg>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="grid-2-equal">
+      <div class="glass panel">
+        <div class="panel-header">
+          <h2 class="panel-title emerald">Forwarding &amp; Proxy Rules</h2>
+          <span id="forward-count" class="badge">0 rules</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Proto</th>
+                <th>Listen</th>
+                <th>Target</th>
+              </tr>
+            </thead>
+            <tbody id="forward-tbody">
+              <tr><td colspan="3" class="empty-msg">No forward rules loaded.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="glass panel">
+        <div class="panel-header">
+          <h2 class="panel-title amber">Live Event &amp; Failover Log</h2>
+          <span id="event-count" class="badge">0 events</span>
+        </div>
+        <ul id="event-list" class="event-list">
+          <li class="empty-msg">Waiting for events...</li>
+        </ul>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let latestSnapshot = null;
+    let toastTimer = null;
+    let actionInFlight = false;
+
+    const htmlCache = {
+      transportTbody: null,
+      forwardTbody: null,
+      eventList: null,
+      kpiExits: null,
+      matrixExits: null,
+    };
+
+    function setHtmlIfChanged(key, el, html) {
+      if (htmlCache[key] !== html) {
+        htmlCache[key] = html;
+        el.innerHTML = html;
+      }
+    }
+
+    function esc(v) {
+      return String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function fmtUptime(secs) {
+      const s = Math.max(0, Number(secs) || 0);
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const rem = s % 60;
+      return `${h}h ${String(m).padStart(2, "0")}m ${String(rem).padStart(2, "0")}s`;
+    }
+
+    function fmtBytes(bytes) {
+      const n = Number(bytes) || 0;
+      const units = ["B", "KB", "MB", "GB", "TB"];
+      let idx = 0;
+      let val = n;
+      while (val >= 1024 && idx < units.length - 1) {
+        val /= 1024;
+        idx++;
+      }
+      return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(2)} ${units[idx]}`;
+    }
+
+    function showToast(msg, isError = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.toggle("error", Boolean(isError));
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 4200);
+    }
+
+    function getControlCapabilities(snap) {
+      const role = String(snap?.role || "").toLowerCase();
+      const mode = String(snap?.tunnel_mode || "direct").toLowerCase();
+      const isExit = role === "exit";
+      const isReverse = mode === "reverse";
+      return { isExit, isReverse };
+    }
+
+    function syncControlButtons() {
+      const { isExit, isReverse } = getControlCapabilities(latestSnapshot);
+      const btnProbe = document.getElementById("btn-probe");
+      const btnSwitch = document.getElementById("btn-switch");
+      const btnRotate = document.getElementById("btn-rotate");
+
+      btnProbe.disabled = actionInFlight || isExit;
+      btnProbe.title = isExit
+        ? "Available on Entry node"
+        : actionInFlight
+        ? "Action in progress..."
+        : "Probe all configured transports";
+
+      btnSwitch.disabled = actionInFlight || isExit || isReverse;
+      btnSwitch.title = isExit
+        ? "Available on Entry node"
+        : isReverse
+        ? "Controlled by Exit in reverse mode"
+        : actionInFlight
+        ? "Action in progress..."
+        : "Force switch to best healthy transport";
+
+      btnRotate.disabled = actionInFlight || isExit || isReverse;
+      btnRotate.title = isExit
+        ? "Available on Entry node"
+        : isReverse
+        ? "Controlled by Exit in reverse mode"
+        : actionInFlight
+        ? "Action in progress..."
+        : "Rotate parallel tunnel pool sessions";
+
+      document.querySelectorAll(".js-switch-btn").forEach((btn) => {
+        const isRowActive = btn.dataset.active === "1";
+        btn.disabled = actionInFlight || isRowActive || isExit || isReverse;
+        if (isRowActive) {
+          btn.title = "Currently active transport";
+        } else if (isExit) {
+          btn.title = "Available on Entry node";
+        } else if (isReverse) {
+          btn.title = "Controlled by Exit in reverse mode";
+        } else if (actionInFlight) {
+          btn.title = "Action in progress...";
+        } else {
+          btn.title = `Switch active transport to ${btn.dataset.transport || ""}`;
+        }
+      });
+    }
+
+    function buildPoints(values, width, height, maxOverride) {
+      const nums = (values || []).map((v) => Number(v) || 0);
+      if (nums.length === 0) return "";
+      const maxVal = Math.max(1, Number(maxOverride) || Math.max(...nums));
+      const padTop = 14;
+      const padBottom = 6;
+      const usableH = height - padTop - padBottom;
+      if (nums.length === 1) {
+        const y = height - padBottom - (nums[0] / maxVal) * usableH;
+        return `0,${y.toFixed(1)} ${width},${y.toFixed(1)}`;
+      }
+      const stepX = width / (nums.length - 1);
+      return nums
+        .map((v, i) => {
+          const x = i * stepX;
+          const y = height - padBottom - (v / maxVal) * usableH;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(" ");
+    }
+
+    function renderSingleSparkline(svgId, values, strokeColor, unitLabel) {
+      const svg = document.getElementById(svgId);
+      const w = 400, h = 82;
+      const nums = (values || []).map((v) => Number(v) || 0);
+      if (nums.length === 0) {
+        svg.innerHTML = `<line x1="0" y1="${h - 8}" x2="${w}" y2="${h - 8}" stroke="rgba(148,163,184,0.22)" stroke-dasharray="4 4" stroke-width="1.5"/>`;
+        return;
+      }
+      const peak = Math.max(...nums);
+      const maxVal = Math.max(1, peak);
+      const pts = buildPoints(nums, w, h, maxVal);
+      const areaPts = `0,${h} ${pts} ${w},${h}`;
+      svg.innerHTML = `
+        <defs>
+          <linearGradient id="grad-${svgId}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.34"/>
+            <stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.02"/>
+          </linearGradient>
+        </defs>
+        <line x1="0" y1="14" x2="${w}" y2="14" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3 4" stroke-width="1"/>
+        <text x="${w - 4}" y="11" text-anchor="end" fill="rgba(148,163,184,0.7)" font-size="9.5" font-family="ui-monospace, monospace">max ${peak} ${esc(unitLabel)}</text>
+        <polygon points="${areaPts}" fill="url(#grad-${svgId})"/>
+        <polyline points="${pts}" fill="none" stroke="${strokeColor}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+      `;
+    }
+
+    function renderDualSparkline(svgId, txVals, rxVals) {
+      const svg = document.getElementById(svgId);
+      const w = 400, h = 82;
+      const txNums = (txVals || []).map((v) => Number(v) || 0);
+      const rxNums = (rxVals || []).map((v) => Number(v) || 0);
+      const all = [...txNums, ...rxNums];
+      if (all.length === 0) {
+        svg.innerHTML = `<line x1="0" y1="${h - 8}" x2="${w}" y2="${h - 8}" stroke="rgba(148,163,184,0.22)" stroke-dasharray="4 4" stroke-width="1.5"/>`;
+        return;
+      }
+      const peak = Math.max(...all);
+      const maxVal = Math.max(1, peak);
+      const txPts = buildPoints(txNums, w, h, maxVal);
+      const rxPts = buildPoints(rxNums, w, h, maxVal);
+      svg.innerHTML = `
+        <line x1="0" y1="14" x2="${w}" y2="14" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3 4" stroke-width="1"/>
+        <text x="${w - 4}" y="11" text-anchor="end" fill="rgba(148,163,184,0.7)" font-size="9.5" font-family="ui-monospace, monospace">max ${peak} KB/s</text>
+        ${txPts ? `<polyline points="${txPts}" fill="none" stroke="#10b981" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>` : ""}
+        ${rxPts ? `<polyline points="${rxPts}" fill="none" stroke="#22d3ee" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>` : ""}
+      `;
+    }
+
+    function classifyEventClass(ev) {
+      const lower = String(ev || "").toLowerCase();
+      if (
+        lower.includes("failover") ||
+        lower.includes("switched") ||
+        lower.includes("rotating") ||
+        lower.includes("hop")
+      ) {
+        return "event-warn";
+      }
+      if (
+        lower.includes("fail") ||
+        lower.includes("error") ||
+        lower.includes("cutoff") ||
+        lower.includes("down") ||
+        lower.includes("[err") ||
+        lower.includes("err:")
+      ) {
+        return "event-err";
+      }
+      if (lower.includes("warn") || lower.includes("switch") || lower.includes("rotate")) {
+        return "event-warn";
+      }
+      if (lower.includes("ok") || lower.includes("connected") || lower.includes("healthy")) {
+        return "event-ok";
+      }
+      return "event-info";
+    }
+
+    function renderSnapshot(snap) {
+      latestSnapshot = snap;
+
+      document.getElementById("live-dot").classList.remove("offline");
+      document.getElementById("offline-banner").classList.remove("visible");
+
+      const role = String(snap.role || "unknown").toUpperCase();
+      const mode = String(snap.tunnel_mode || "direct").toUpperCase();
+      const { isExit, isReverse } = getControlCapabilities(snap);
+
+      const roleBadge = document.getElementById("role-badge");
+      roleBadge.textContent = role;
+      roleBadge.className = "badge " + (role === "ENTRY" ? "role-entry" : role === "EXIT" ? "role-exit" : "");
+
+      const modeBadge = document.getElementById("mode-badge");
+      modeBadge.style.display = "";
+      if (isReverse) {
+        modeBadge.textContent = "← REVERSE";
+        modeBadge.className = "badge mode-reverse";
+        modeBadge.title = "Reverse mode: Exit dials Entry (Switch/Rotate controlled by Exit)";
+      } else {
+        modeBadge.textContent = "→ DIRECT";
+        modeBadge.className = "badge mode-direct";
+        modeBadge.title = "Direct mode: Entry dials Exit";
+      }
+
+      const activeStr = snap.active_transport
+        ? (snap.active_port ? `${snap.active_transport}:${snap.active_port}` : snap.active_transport)
+        : "none";
+      const dirArrow = isReverse ? " ← " : " → ";
+      const exitHostSuffix = snap.active_exit_host ? `${dirArrow}${snap.active_exit_host}` : "";
+      document.getElementById("active-pill").textContent = `active: ${activeStr}${exitHostSuffix}`;
+
+      const hopBadge = document.getElementById("hop-badge");
+      if (snap.port_hop_active != null) {
+        hopBadge.textContent = `hop: :${snap.port_hop_active}`;
+        hopBadge.style.display = "";
+      } else {
+        hopBadge.style.display = "none";
+      }
+
+      const socks5Badge = document.getElementById("socks5-badge");
+      if (snap.socks5_enabled) {
+        socks5Badge.textContent = `SOCKS5 :${snap.socks5_listen_port}${snap.socks5_auth ? " [AUTH]" : ""}`;
+        socks5Badge.style.display = "";
+      } else {
+        socks5Badge.style.display = "none";
+      }
+
+      document.getElementById("uptime-text").textContent = `up ${fmtUptime(snap.uptime_secs)}`;
+
+      // KPI: Active Transport & Node
+      document.getElementById("kpi-transport").textContent = snap.active_transport || "none";
+      document.getElementById("kpi-port").textContent = snap.active_port ? `port: ${snap.active_port}` : "port: -";
+
+      const backups = Array.isArray(snap.backup_exits) ? snap.backup_exits : [];
+      const exitPills = [];
+      if (snap.active_exit_host) {
+        exitPills.push(`<span class="pill-exit" title="Active Exit host">${isReverse ? "←" : "→"} ${esc(snap.active_exit_host)}</span>`);
+      }
+      if (backups.length > 0) {
+        exitPills.push(
+          `<span class="pill-backup" title="Backup exits: ${esc(backups.join(", "))}">+${backups.length} backup${backups.length === 1 ? "" : "s"}</span>`
+        );
+      }
+      setHtmlIfChanged("kpiExits", document.getElementById("kpi-exits"), exitPills.join(""));
+
+      const matrixPills = [];
+      if (snap.active_exit_host) {
+        matrixPills.push(`<span class="pill-exit" title="Active Exit">exit: ${esc(snap.active_exit_host)}</span>`);
+      }
+      backups.forEach((b) => {
+        matrixPills.push(`<span class="pill-backup" title="Configured backup exit">backup: ${esc(b)}</span>`);
+      });
+      setHtmlIfChanged("matrixExits", document.getElementById("matrix-exits"), matrixPills.join(""));
+
+      const activeResult = (snap.transport_results || []).find(
+        (r) => r.transport === snap.active_transport && (!snap.active_port || r.port === snap.active_port)
+      ) || snap.last_probe;
+
+      if (activeResult) {
+        document.getElementById("kpi-rtt").textContent =
+          `${Number(activeResult.p50_ms).toFixed(1)} / ${Number(activeResult.p95_ms).toFixed(1)} ms`;
+      } else {
+        const latestRtt = (snap.rtt_history || []).slice(-1)[0];
+        document.getElementById("kpi-rtt").textContent = latestRtt != null ? `${latestRtt} ms` : "-- / -- ms";
+      }
+      document.getElementById("kpi-probes").textContent = `probes: ${snap.probes_ok} ok / ${snap.probes_fail} fail`;
+      document.getElementById("kpi-conns").textContent = `${snap.active_conns} / ${snap.total_conns}`;
+      document.getElementById("kpi-conns-sub").textContent = snap.socks5_enabled
+        ? `mux streams • SOCKS5 :${snap.socks5_listen_port}${snap.socks5_auth ? " [AUTH]" : ""}`
+        : "multiplexed streams";
+
+      document.getElementById("kpi-traffic").textContent = `${fmtBytes(snap.bytes_tx)} / ${fmtBytes(snap.bytes_rx)}`;
+
+      const txLast = Number((snap.tx_rate_history || []).slice(-1)[0]) || 0;
+      const rxLast = Number((snap.rx_rate_history || []).slice(-1)[0]) || 0;
+      document.getElementById("kpi-rates").textContent = `rate: ${txLast} / ${rxLast} KB/s`;
+
+      const poolHealthy = Number(snap.pool_healthy ?? 0);
+      const poolSize = Number(snap.pool_size ?? 0);
+      const kpiPool = document.getElementById("kpi-pool");
+      kpiPool.textContent = `${poolHealthy} / ${poolSize}`;
+      kpiPool.style.color =
+        poolSize === 0
+          ? "var(--muted)"
+          : poolHealthy >= poolSize
+          ? "var(--emerald)"
+          : poolHealthy > 0
+          ? "var(--amber)"
+          : "var(--rose)";
+      document.getElementById("kpi-pool-sub").textContent =
+        poolSize > 0 ? "healthy sessions" : "no active pool";
+
+      document.getElementById("kpi-failovers").textContent = String(snap.failovers_total ?? 0);
+
+      // Transport Health Table (cached innerHTML)
+      const results = snap.transport_results || [];
+      document.getElementById("transport-count").textContent = `${results.length} endpoints`;
+      const tbody = document.getElementById("transport-tbody");
+      let transportHtml;
+      if (results.length === 0) {
+        const emptyHint = isExit
+          ? "Exit node does not initiate probes."
+          : `No probe results yet. Click "Probe All" to run sustained probes.`;
+        transportHtml = `<tr><td colspan="8" class="empty-msg">${emptyHint}</td></tr>`;
+      } else {
+        transportHtml = results
+          .map((tr) => {
+            const isActive =
+              snap.active_transport === tr.transport &&
+              (!snap.active_port || snap.active_port === tr.port);
+            const scoreColor = !tr.ok
+              ? "var(--rose)"
+              : tr.score >= 70
+              ? "var(--emerald)"
+              : tr.score >= 40
+              ? "var(--amber)"
+              : "var(--rose)";
+            const cutoffHtml =
+              tr.cutoff_at != null
+                ? `<span class="cutoff-warn">@${esc(tr.cutoff_at)}</span>`
+                : `<span style="color:var(--muted)">-</span>`;
+            const errTitle = tr.error ? ` title="${esc(tr.error)}"` : "";
+            const btnDisabled = actionInFlight || isActive || isExit || isReverse;
+            const btnTitle = isActive
+              ? "Currently active transport"
+              : isExit
+              ? "Available on Entry node"
+              : isReverse
+              ? "Controlled by Exit in reverse mode"
+              : actionInFlight
+              ? "Action in progress..."
+              : `Switch active transport to ${tr.transport}`;
+            const btnClass = isActive
+              ? "btn btn-sm btn-active-tag js-switch-btn"
+              : "btn btn-sm btn-cyan js-switch-btn";
+            return `
+              <tr class="${isActive ? "active-row" : ""}"${errTitle}>
+                <td>${isActive ? "▶ " : ""}${esc(tr.transport)}</td>
+                <td>${esc(tr.port)}</td>
+                <td><span class="state-pill ${tr.ok ? "state-ok" : "state-down"}">${tr.ok ? "OK" : "DOWN"}</span></td>
+                <td>
+                  <div class="score-cell">
+                    <div class="score-bar"><div class="score-fill" style="width:${Math.min(100, Math.max(0, Number(tr.score) || 0))}%;background:${scoreColor}"></div></div>
+                    <span>${esc(tr.score)}</span>
+                  </div>
+                </td>
+                <td>${Number(tr.p50_ms).toFixed(1)} / ${Number(tr.p95_ms).toFixed(1)} ms</td>
+                <td>${Number(tr.throughput_mbps).toFixed(2)} Mbps</td>
+                <td>${cutoffHtml}</td>
+                <td>
+                  <button class="${btnClass}" type="button" data-transport="${esc(tr.transport)}" data-active="${isActive ? "1" : "0"}" title="${esc(btnTitle)}"${btnDisabled ? " disabled" : ""}>
+                    ${isActive ? "Active" : "Switch"}
+                  </button>
+                </td>
+              </tr>
+            `;
+          })
+          .join("");
+      }
+      setHtmlIfChanged("transportTbody", tbody, transportHtml);
+
+      // Sparklines
+      const rttHist = snap.rtt_history || [];
+      const txHist = snap.tx_rate_history || [];
+      const rxHist = snap.rx_rate_history || [];
+      const rttNow = rttHist.length ? `${Number(rttHist[rttHist.length - 1]) || 0} ms` : "-- ms";
+      document.getElementById("rtt-stat").textContent = `now: ${rttNow}`;
+      document.getElementById("tx-stat").textContent = `TX: ${txLast} KB/s`;
+      document.getElementById("rx-stat").textContent = `RX: ${rxLast} KB/s`;
+      renderSingleSparkline("svg-rtt", rttHist, "#22d3ee", "ms");
+      renderDualSparkline("svg-rate", txHist, rxHist);
+
+      // Forwards + Built-in SOCKS5 & HTTP Proxy (cached innerHTML)
+      const forwards = snap.forwards || [];
+      const socks5Enabled = Boolean(snap.socks5_enabled);
+      const httpEnabled = Boolean(snap.http_proxy_enabled);
+      const proxyTags = [];
+      if (socks5Enabled) proxyTags.push("SOCKS5");
+      if (httpEnabled) proxyTags.push("HTTP");
+      const countLabel = proxyTags.length > 0
+        ? (forwards.length > 0 ? `${forwards.length} rules + ${proxyTags.join(" + ")}` : `${proxyTags.join(" + ")} active`)
+        : `${forwards.length} rules`;
+      document.getElementById("forward-count").textContent = countLabel;
+
+      const fBody = document.getElementById("forward-tbody");
+      let forwardHtml = "";
+      if (socks5Enabled) {
+        const authTag = snap.socks5_auth
+          ? `<span class="pill-auth">AUTH</span>`
+          : `<span style="color:var(--muted);margin-left:5px;">(no auth)</span>`;
+        forwardHtml += `
+          <tr class="socks5-row">
+            <td style="color:var(--violet);font-weight:700">SOCKS5</td>
+            <td>:${esc(snap.socks5_listen_port)}</td>
+            <td style="color:var(--cyan)">Dynamic Exit${authTag}</td>
+          </tr>`;
+      }
+      if (httpEnabled) {
+        const authTag = snap.http_proxy_auth
+          ? `<span class="pill-auth">AUTH</span>`
+          : `<span style="color:var(--muted);margin-left:5px;">(no auth)</span>`;
+        forwardHtml += `
+          <tr class="socks5-row">
+            <td style="color:var(--amber);font-weight:700">HTTP</td>
+            <td>:${esc(snap.http_proxy_listen_port)}</td>
+            <td style="color:var(--cyan)">HTTP/CONNECT Exit${authTag}</td>
+          </tr>`;
+      }
+      if (forwards.length > 0) {
+        forwardHtml += forwards
+          .map(
+            (fw) => `
+            <tr>
+              <td style="color:var(--cyan);font-weight:700">${esc(String(fw.proto || "tcp").toUpperCase())}</td>
+              <td>:${esc(fw.listen_port)}</td>
+              <td style="color:var(--emerald)">${esc(fw.target_host)}:${esc(fw.target_port)}</td>
+            </tr>`
+          )
+          .join("");
+      }
+      if (!forwardHtml) {
+        forwardHtml = `<tr><td colspan="3" class="empty-msg">No forward rules configured.</td></tr>`;
+      }
+      setHtmlIfChanged("forwardTbody", fBody, forwardHtml);
+
+      // Events (newest first, cached innerHTML)
+      const events = [...(snap.recent_events || [])].reverse();
+      document.getElementById("event-count").textContent = `${events.length} events`;
+      const evList = document.getElementById("event-list");
+      const eventHtml =
+        events.length === 0
+          ? `<li class="empty-msg">No events recorded yet.</li>`
+          : events
+              .map((ev) => `<li class="event-item ${classifyEventClass(ev)}">${esc(ev)}</li>`)
+              .join("");
+      setHtmlIfChanged("eventList", evList, eventHtml);
+
+      syncControlButtons();
+    }
+
+    async function fetchStatus() {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4000);
+      try {
+        const res = await fetch("/status", { cache: "no-store", signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const snap = await res.json();
+        renderSnapshot(snap);
+      } catch (err) {
+        document.getElementById("live-dot").classList.add("offline");
+        const banner = document.getElementById("offline-banner");
+        const reason =
+          err && err.name === "AbortError" ? "request timed out (4s)" : (err?.message || "network error");
+        banner.textContent = `Offline / Reconnecting to /status (${reason})`;
+        banner.classList.add("visible");
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    async function probeAll() {
+      if (actionInFlight) return;
+      actionInFlight = true;
+      syncControlButtons();
+      showToast("Probing all transports...");
+      try {
+        const res = await fetch("/api/probe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || `Probe failed (HTTP ${res.status})`, true);
+        } else if (Array.isArray(data)) {
+          const okCount = data.filter((r) => r.ok).length;
+          showToast(`Probe complete: ${okCount}/${data.length} healthy`, okCount === 0 && data.length > 0);
+        } else {
+          showToast("Probe complete");
+        }
+        await fetchStatus();
+      } catch (err) {
+        showToast(`Probe error: ${err.message}`, true);
+      } finally {
+        actionInFlight = false;
+        syncControlButtons();
+      }
+    }
+
+    async function switchTransport(transportKind) {
+      if (actionInFlight) return;
+      actionInFlight = true;
+      syncControlButtons();
+      showToast(transportKind ? `Switching to ${transportKind}...` : "Switching to best transport...");
+      try {
+        const opts = {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: transportKind ? JSON.stringify({ transport: transportKind }) : "{}"
+        };
+        const res = await fetch("/api/switch", opts);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          showToast(data.error || `Switch failed (HTTP ${res.status})`, true);
+        } else {
+          showToast(data.message || "Switched transport");
+        }
+        await fetchStatus();
+      } catch (err) {
+        showToast(`Switch error: ${err.message}`, true);
+      } finally {
+        actionInFlight = false;
+        syncControlButtons();
+      }
+    }
+
+    async function rotatePool() {
+      if (actionInFlight) return;
+      actionInFlight = true;
+      syncControlButtons();
+      showToast("Rotating tunnel pool...");
+      try {
+        const res = await fetch("/api/rotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          showToast(data.error || `Rotate failed (HTTP ${res.status})`, true);
+        } else {
+          showToast(data.message || "Tunnel pool rotated");
+        }
+        await fetchStatus();
+      } catch (err) {
+        showToast(`Rotate error: ${err.message}`, true);
+      } finally {
+        actionInFlight = false;
+        syncControlButtons();
+      }
+    }
+
+    async function copyPairingToken() {
+      const tok = latestSnapshot && latestSnapshot.pairing_token;
+      if (!tok) {
+        showToast("No pairing token available on this node", true);
+        return;
+      }
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(tok);
+          copied = true;
+        } catch (_) {
+          copied = false;
+        }
+      }
+      if (!copied) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = tok;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.left = "-9999px";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand("copy");
+          document.body.removeChild(ta);
+        } catch (err) {
+          showToast(`Clipboard copy failed: ${err.message}`, true);
+          return;
+        }
+      }
+      if (copied) {
+        showToast("Copied hg1:// pairing token to clipboard");
+      } else {
+        showToast("Clipboard copy blocked by browser", true);
+      }
+    }
+
+    document.getElementById("btn-probe").addEventListener("click", probeAll);
+    document.getElementById("btn-switch").addEventListener("click", () => switchTransport(null));
+    document.getElementById("btn-rotate").addEventListener("click", rotatePool);
+    document.getElementById("btn-token").addEventListener("click", copyPairingToken);
+    document.getElementById("transport-tbody").addEventListener("click", (ev) => {
+      const btn = ev.target.closest(".js-switch-btn");
+      if (btn && !btn.disabled && !actionInFlight && btn.dataset.transport) {
+        switchTransport(btn.dataset.transport);
+      }
+    });
+
+    (function pollLoop() {
+      fetchStatus().finally(() => {
+        setTimeout(pollLoop, 1500);
+      });
+    })();
+  </script>
+</body>
+</html>

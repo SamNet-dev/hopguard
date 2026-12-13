@@ -1,0 +1,2649 @@
+use crate::auth::ReplayCache;
+use crate::config::{
+    Config, ForwardProto, ForwardRule, ProbeConfig, TransportEndpoint, TransportKind, TunnelMode,
+};
+use crate::http_proxy::{self, HttpProxyRequest};
+use crate::limits::{RateLimitedStream, TrafficLimiter};
+use crate::metrics::{spawn_metrics_server, ControlCommand, SharedMetrics};
+use crate::mux::{read_udp_frame, write_udp_frame, MuxClient, MuxStream, MAX_UDP_PAYLOAD};
+use crate::ops;
+use crate::probe::{self, probe_endpoint, probe_existing_mux, ProbeResult};
+use crate::socks5;
+use crate::transport::{self, TransportAcceptor};
+use anyhow::{anyhow, Result};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{
+    copy_bidirectional_with_sizes, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
+};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
+
+const MAX_UDP_PEERS: usize = 4096;
+const COPY_BUF_SIZE: usize = 64 * 1024;
+const PRE_AUTH_CONCURRENCY_LIMIT: usize = 256;
+const CLIENT_CONCURRENCY_LIMIT: usize = 2048;
+const FAILOVER_ALL_FAILED_COOLDOWN: Duration = Duration::from_secs(2);
+const SOCKS5_UPSTREAM_STATUS_TIMEOUT: Duration = Duration::from_secs(12);
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_session_id() -> u64 {
+    NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+struct ActiveConnGuard(Arc<SharedMetrics>);
+
+impl ActiveConnGuard {
+    fn new(metrics: Arc<SharedMetrics>) -> Self {
+        metrics.active_conns.fetch_add(1, Ordering::Relaxed);
+        metrics.total_conns.fetch_add(1, Ordering::Relaxed);
+        Self(metrics)
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct UdpPeerGuard {
+    peers: Arc<std::sync::Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>,
+    peer: SocketAddr,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl Drop for UdpPeerGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&self.peer)
+            .map(|s| s.same_channel(&self.tx))
+            .unwrap_or(false)
+        {
+            guard.remove(&self.peer);
+        }
+    }
+}
+
+/// Transparent stream wrapper that increments `SharedMetrics` live as bytes flow so
+/// long-lived flows report accurate KB/s and RST/shutdown never loses byte accounting.
+struct CountingStream<S> {
+    inner: S,
+    metrics: Arc<SharedMetrics>,
+}
+
+impl<S> CountingStream<S> {
+    fn new(inner: S, metrics: Arc<SharedMetrics>) -> Self {
+        Self { inner, metrics }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let n = buf.filled().len().saturating_sub(before);
+            if n > 0 {
+                self.metrics.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                self.metrics
+                    .bytes_tx
+                    .fetch_add(*n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct FailoverGate {
+    last_all_failed: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct PooledSession {
+    id: u64,
+    mux: MuxClient,
+    endpoint: TransportEndpoint,
+    created_at: Instant,
+}
+
+#[derive(Clone)]
+struct ActivePool {
+    generation: u64,
+    exit_host: String,
+    kind: TransportKind,
+    endpoint: TransportEndpoint,
+    sessions: Vec<PooledSession>,
+    rr_cursor: Arc<AtomicUsize>,
+}
+
+impl ActivePool {
+    fn healthy_count(&self) -> usize {
+        self.sessions.iter().filter(|s| !s.mux.is_closed()).count()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ForwardStreamKind {
+    Tcp,
+    Udp,
+    Socks5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ForwardKey {
+    listen_port: u16,
+    proto: u8,
+    target_host: String,
+    target_port: u16,
+}
+
+impl ForwardKey {
+    fn from_rule(rule: &ForwardRule) -> Self {
+        let proto = match rule.proto {
+            ForwardProto::Tcp => 0,
+            ForwardProto::Udp => 1,
+            ForwardProto::Both => 2,
+        };
+        Self {
+            listen_port: rule.listen_port,
+            proto,
+            target_host: rule.target_host.clone(),
+            target_port: rule.target_port,
+        }
+    }
+}
+
+struct ForwardRuleHandle {
+    stop_tx: watch::Sender<bool>,
+    resolved: ForwardRule,
+    tcp_addr: Option<SocketAddr>,
+    udp_addr: Option<SocketAddr>,
+}
+
+#[derive(Clone)]
+struct ForwardSpawnCtx {
+    active_lock: Arc<RwLock<Option<ActivePool>>>,
+    failover_mutex: Arc<Mutex<FailoverGate>>,
+    generation_counter: Arc<AtomicU64>,
+    live_cfg: Arc<std::sync::RwLock<Arc<Config>>>,
+    psk: [u8; 32],
+    metrics: Arc<SharedMetrics>,
+    client_conn_sem: Arc<Semaphore>,
+    limiter: Arc<TrafficLimiter>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+fn read_live_cfg(live_cfg: &std::sync::RwLock<Arc<Config>>) -> Arc<Config> {
+    live_cfg.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+pub struct EntryHandle {
+    pub bound_forwards: Vec<(u16, SocketAddr)>,
+    pub bound_udp_forwards: Vec<(u16, SocketAddr)>,
+    pub bound_socks5: Option<SocketAddr>,
+    pub bound_http_proxy: Option<SocketAddr>,
+    pub bound_reverse_transports: Vec<TransportEndpoint>,
+    pub metrics_addr: SocketAddr,
+    pub metrics: Arc<SharedMetrics>,
+    pub control_tx: mpsc::Sender<ControlCommand>,
+    pub limiter: Arc<TrafficLimiter>,
+    live_cfg: Arc<std::sync::RwLock<Arc<Config>>>,
+    forward_registry: Arc<Mutex<HashMap<ForwardKey, ForwardRuleHandle>>>,
+    forward_ctx: ForwardSpawnCtx,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl EntryHandle {
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Returns currently bound TCP forward listeners `(target_port, listen_addr)` including hot-reloaded rules.
+    pub async fn current_bound_forwards(&self) -> Vec<(u16, SocketAddr)> {
+        let reg = self.forward_registry.lock().await;
+        reg.values()
+            .filter_map(|h| h.tcp_addr.map(|addr| (h.resolved.target_port, addr)))
+            .collect()
+    }
+
+    /// Zero-downtime hot-reload (`SIGHUP`): updates `backup_exits` and diffs `[[forwards]]`
+    /// without dropping unchanged forward listeners or any active user tunnels.
+    pub async fn reload_config(&self, new_cfg: Config) -> Result<String> {
+        new_cfg.validate()?;
+        if !new_cfg.role.is_entry() {
+            return Err(anyhow!("cannot reload entry with non-entry config"));
+        }
+
+        // Update live_cfg first so failover/probe immediately sees new backup_exits.
+        {
+            let mut w = self.live_cfg.write().unwrap_or_else(|p| p.into_inner());
+            *w = Arc::new(new_cfg.clone());
+        }
+
+        let desired_keys: HashSet<ForwardKey> =
+            new_cfg.forwards.iter().map(ForwardKey::from_rule).collect();
+
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let resolved_list: Vec<ForwardRule>;
+        {
+            let mut reg = self.forward_registry.lock().await;
+            let to_remove: Vec<ForwardKey> = reg
+                .keys()
+                .filter(|k| !desired_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in to_remove {
+                if let Some(old) = reg.remove(&key) {
+                    let _ = old.stop_tx.send(true);
+                    removed += 1;
+                }
+            }
+
+            for rule in &new_cfg.forwards {
+                let key = ForwardKey::from_rule(rule);
+                if reg.contains_key(&key) {
+                    continue;
+                }
+                let handle = spawn_forward_rule(&self.forward_ctx, rule).await?;
+                reg.insert(key, handle);
+                added += 1;
+            }
+
+            resolved_list = reg.values().map(|h| h.resolved.clone()).collect();
+        }
+
+        self.metrics.set_forwards(resolved_list).await;
+        self.metrics
+            .set_backup_exits(new_cfg.backup_exits.clone())
+            .await;
+        let msg = format!(
+            "hot-reloaded config (+{added}/-{removed} forwards, {} backup exits)",
+            new_cfg.backup_exits.len()
+        );
+        self.metrics.push_event(msg.clone()).await;
+        tracing::info!("{msg}");
+        Ok(msg)
+    }
+}
+
+fn parse_bind_socket_addr(bind_ip: Option<&str>, port: u16) -> Result<SocketAddr> {
+    let host = bind_ip.unwrap_or("0.0.0.0").trim().trim_matches(['[', ']']);
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|e| anyhow!("invalid bind_ip '{host}': {e}"))?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while let Ok(()) = rx.changed().await {
+        if *rx.borrow() {
+            break;
+        }
+    }
+}
+
+fn retire_mux_client(mux: MuxClient, mut shutdown_rx: watch::Receiver<bool>) {
+    if mux.is_closed() {
+        return;
+    }
+    tokio::spawn(async move {
+        let max_drain = tokio::time::Instant::now() + Duration::from_secs(3600);
+        loop {
+            if mux.is_closed() || mux.active_streams() == 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= max_drain {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = wait_shutdown(&mut shutdown_rx) => break,
+            }
+        }
+        drop(mux);
+    });
+}
+
+fn retire_pool_sessions(sessions: Vec<PooledSession>, shutdown_rx: &watch::Receiver<bool>) {
+    for sess in sessions {
+        retire_mux_client(sess.mux, shutdown_rx.clone());
+    }
+}
+
+fn configured_sni(cfg: &Config) -> String {
+    cfg.transports
+        .iter()
+        .find_map(|ep| ep.sni.clone())
+        .unwrap_or_else(|| "cdn.cloudflare.net".to_string())
+}
+
+fn hop_endpoint(cfg: &Config, port: u16) -> TransportEndpoint {
+    TransportEndpoint {
+        kind: TransportKind::TcpTls,
+        port,
+        ws_path: None,
+        sni: Some(configured_sni(cfg)),
+        ws_host: None,
+    }
+}
+
+fn candidate_exit_hosts(cfg: &Config) -> Vec<String> {
+    let mut hosts = Vec::new();
+    if let Some(ref primary) = cfg.exit_host {
+        let p = primary.trim();
+        if !p.is_empty() {
+            hosts.push(p.to_string());
+        }
+    }
+    for b in &cfg.backup_exits {
+        let trimmed = b.trim();
+        if !trimmed.is_empty() && !hosts.iter().any(|h| h == trimmed) {
+            hosts.push(trimmed.to_string());
+        }
+    }
+    hosts
+}
+
+/// Clones `cfg.transports` and, if `cfg.port_hop.enabled`, appends the current deterministic
+/// `TcpTls` hop endpoint while updating `metrics.port_hop_active`.
+async fn effective_transports(
+    cfg: &Config,
+    psk: &[u8; 32],
+    metrics: &SharedMetrics,
+) -> (Vec<TransportEndpoint>, Option<u16>) {
+    let mut list = cfg.transports.clone();
+    if cfg.port_hop.enabled {
+        let hop_port = cfg.port_hop.derive_port(psk, cfg.port_hop.current_window());
+        if !list
+            .iter()
+            .any(|ep| ep.kind == TransportKind::TcpTls && ep.port == hop_port)
+        {
+            list.push(hop_endpoint(cfg, hop_port));
+        }
+        metrics.set_port_hop_active(Some(hop_port)).await;
+        (list, Some(hop_port))
+    } else {
+        metrics.set_port_hop_active(None).await;
+        (list, None)
+    }
+}
+
+async fn dial_pool_session(
+    exit_host: &str,
+    endpoint: &TransportEndpoint,
+    psk: &[u8; 32],
+    timeout: Duration,
+) -> Option<PooledSession> {
+    let res = tokio::time::timeout(
+        timeout,
+        transport::connect_and_auth(exit_host, endpoint, psk),
+    )
+    .await;
+    match res {
+        Ok(Ok(stream)) => Some(PooledSession {
+            id: next_session_id(),
+            mux: MuxClient::spawn(stream),
+            endpoint: endpoint.clone(),
+            created_at: Instant::now(),
+        }),
+        Ok(Err(e)) => {
+            tracing::debug!(
+                exit_host = %exit_host,
+                transport = %endpoint.kind,
+                port = endpoint.port,
+                error = %e,
+                "entry pool dial failed"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::debug!(
+                exit_host = %exit_host,
+                transport = %endpoint.kind,
+                port = endpoint.port,
+                "entry pool dial timed out"
+            );
+            None
+        }
+    }
+}
+
+async fn build_active_pool(
+    exit_host: &str,
+    endpoint: TransportEndpoint,
+    first_mux: MuxClient,
+    psk: &[u8; 32],
+    cfg: &Config,
+    generation: u64,
+) -> ActivePool {
+    let target_size = cfg.pool.size.max(1);
+    let mut sessions = Vec::with_capacity(target_size);
+    sessions.push(PooledSession {
+        id: next_session_id(),
+        mux: first_mux,
+        endpoint: endpoint.clone(),
+        created_at: Instant::now(),
+    });
+
+    let extra = target_size.saturating_sub(1);
+    if extra > 0 {
+        let timeout = Duration::from_secs(cfg.probe.timeout_secs.max(1));
+        let futs = (0..extra).map(|_| dial_pool_session(exit_host, &endpoint, psk, timeout));
+        for sess in futures::future::join_all(futs).await.into_iter().flatten() {
+            sessions.push(sess);
+        }
+    }
+
+    ActivePool {
+        generation,
+        exit_host: exit_host.to_string(),
+        kind: endpoint.kind,
+        endpoint,
+        sessions,
+        rr_cursor: Arc::new(AtomicUsize::new(0)),
+    }
+}
+
+async fn select_best_pool_on_host(
+    exit_host: &str,
+    cfg: &Config,
+    psk: &[u8; 32],
+    probe_cfg: &ProbeConfig,
+    avoid_kind: Option<TransportKind>,
+    metrics: &Arc<SharedMetrics>,
+) -> Option<(ActivePool, ProbeResult)> {
+    let (transports, _) = effective_transports(cfg, psk, metrics).await;
+    let futs = transports.iter().enumerate().map(|(idx, ep)| async move {
+        let (res, mux_opt) = probe_endpoint(exit_host, ep, psk, probe_cfg).await;
+        (idx, ep.clone(), res, mux_opt)
+    });
+
+    let candidates = futures::future::join_all(futs).await;
+    let mut all_results: Vec<ProbeResult> =
+        candidates.iter().map(|(_, _, r, _)| r.clone()).collect();
+    all_results.sort_by_key(|a| std::cmp::Reverse(a.score));
+    metrics.set_transport_results(all_results).await;
+
+    let mut healthy: Vec<(usize, TransportEndpoint, ProbeResult, MuxClient)> = candidates
+        .into_iter()
+        .filter_map(|(idx, ep, res, mux_opt)| {
+            if res.ok {
+                mux_opt.map(|mux| (idx, ep, res, mux))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if healthy.is_empty() {
+        return None;
+    }
+
+    healthy.sort_by(|a, b| {
+        let a_avoid = avoid_kind == Some(a.1.kind);
+        let b_avoid = avoid_kind == Some(b.1.kind);
+        if a_avoid != b_avoid {
+            return a_avoid.cmp(&b_avoid);
+        }
+        let score_diff = a.2.score.abs_diff(b.2.score);
+        if score_diff <= 5 {
+            a.0.cmp(&b.0)
+        } else {
+            b.2.score.cmp(&a.2.score)
+        }
+    });
+
+    let (_, ep, res, first_mux) = healthy.remove(0);
+    let pool = build_active_pool(exit_host, ep, first_mux, psk, cfg, 0).await;
+    Some((pool, res))
+}
+
+/// Probes candidate Exit hosts (primary first or `preferred_host` first) and returns the
+/// healthiest `ActivePool` across all configured Exits.
+async fn select_best_pool_multi(
+    cfg: &Config,
+    psk: &[u8; 32],
+    probe_cfg: &ProbeConfig,
+    preferred_host: Option<&str>,
+    avoid_kind: Option<TransportKind>,
+    metrics: &Arc<SharedMetrics>,
+) -> Option<(ActivePool, ProbeResult)> {
+    let mut ordered_hosts = candidate_exit_hosts(cfg);
+    if let Some(pref) = preferred_host {
+        if let Some(pos) = ordered_hosts.iter().position(|h| h == pref) {
+            let h = ordered_hosts.remove(pos);
+            ordered_hosts.insert(0, h);
+        }
+    }
+
+    for (idx, host) in ordered_hosts.iter().enumerate() {
+        // Avoid the failing transport only on the host that just failed; backup exits start fresh.
+        let avoid = if idx == 0 { avoid_kind } else { None };
+        if let Some(found) =
+            select_best_pool_on_host(host, cfg, psk, probe_cfg, avoid, metrics).await
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_failover(
+    active_lock: &Arc<RwLock<Option<ActivePool>>>,
+    failover_mutex: &Arc<Mutex<FailoverGate>>,
+    generation_counter: &Arc<AtomicU64>,
+    failed_gen: Option<u64>,
+    cfg: &Config,
+    psk: &[u8; 32],
+    metrics: &Arc<SharedMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+    reason: &str,
+) -> Option<ActivePool> {
+    let mut shutdown_wait = shutdown_rx.clone();
+    let mut gate = tokio::select! {
+        g = failover_mutex.lock() => g,
+        _ = wait_shutdown(&mut shutdown_wait) => return None,
+    };
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+
+    let current_snap = {
+        let guard = active_lock.read().await;
+        guard.as_ref().map(|p| {
+            (
+                p.generation,
+                p.exit_host.clone(),
+                p.kind,
+                p.healthy_count() > 0,
+            )
+        })
+    };
+
+    // If another task already established a healthy pool while we waited for the lock,
+    // reuse it immediately instead of tearing down a brand-new healthy pool.
+    if let Some((cur_gen, _, _, true)) = &current_snap {
+        if failed_gen.is_none() || failed_gen != Some(*cur_gen) {
+            return active_lock.read().await.clone();
+        }
+    }
+
+    // Coalesce probe storms when all transports just failed.
+    if (failed_gen.is_none() || current_snap.is_none())
+        && gate
+            .last_all_failed
+            .map(|t| t.elapsed() < FAILOVER_ALL_FAILED_COOLDOWN)
+            .unwrap_or(false)
+    {
+        return None;
+    }
+
+    let preferred_host = current_snap.as_ref().map(|(_, h, _, _)| h.as_str());
+    let avoid_kind = current_snap.as_ref().map(|(_, _, k, _)| *k);
+    let prev_host = current_snap.as_ref().map(|(_, h, _, _)| h.clone());
+
+    let selected = if cfg.mode == TunnelMode::Reverse {
+        None
+    } else {
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown_wait) => return None,
+            res = select_best_pool_multi(cfg, psk, &cfg.probe, preferred_host, avoid_kind, metrics) => res,
+        }
+    };
+
+    match selected {
+        Some((mut new_pool, probe_res)) => {
+            gate.last_all_failed = None;
+            new_pool.generation = generation_counter.fetch_add(1, Ordering::Relaxed);
+            let old_pool = {
+                let mut guard = active_lock.write().await;
+                guard.replace(new_pool.clone())
+            };
+            let had_previous = old_pool.is_some();
+            if let Some(old) = old_pool {
+                retire_pool_sessions(old.sessions, shutdown_rx);
+            }
+
+            let switched_exit = prev_host
+                .as_deref()
+                .map(|p| p != new_pool.exit_host)
+                .unwrap_or(false);
+
+            metrics
+                .set_active_exit_host(Some(new_pool.exit_host.clone()))
+                .await;
+            metrics
+                .set_active_transport(Some(new_pool.kind), Some(new_pool.endpoint.port))
+                .await;
+            metrics
+                .set_pool_status(new_pool.healthy_count(), cfg.pool.size.max(1))
+                .await;
+            metrics.set_last_probe(probe_res.clone()).await;
+
+            if had_previous {
+                metrics.failovers_total.fetch_add(1, Ordering::Relaxed);
+                let host_tag = if switched_exit {
+                    format!("exit {} via ", new_pool.exit_host)
+                } else {
+                    String::new()
+                };
+                let msg = format!(
+                    "Failover ({reason}): switched to {host_tag}{} port {} ({}/{} pool, p95={:.1}ms, score={})",
+                    new_pool.kind,
+                    new_pool.endpoint.port,
+                    new_pool.healthy_count(),
+                    cfg.pool.size.max(1),
+                    probe_res.p95_ms,
+                    probe_res.score
+                );
+                tracing::warn!("{msg}");
+                metrics.push_event(msg.clone()).await;
+                ops::spawn_telegram_alert(&cfg.alerts, format!("[HopGuard] {msg}"));
+            } else {
+                let msg = format!(
+                    "Connected to {} via {} port {} ({}/{} pool, p95={:.1}ms, score={})",
+                    new_pool.exit_host,
+                    new_pool.kind,
+                    new_pool.endpoint.port,
+                    new_pool.healthy_count(),
+                    cfg.pool.size.max(1),
+                    probe_res.p95_ms,
+                    probe_res.score
+                );
+                tracing::info!("{msg}");
+                metrics.push_event(msg).await;
+            }
+
+            Some(new_pool)
+        }
+        None => {
+            gate.last_all_failed = Some(Instant::now());
+            let old_pool = active_lock.write().await.take();
+            if let Some(old) = old_pool {
+                retire_pool_sessions(old.sessions, shutdown_rx);
+            }
+            metrics.set_active_exit_host(None).await;
+            metrics.set_active_transport(None, None).await;
+            metrics.set_pool_status(0, cfg.pool.size.max(1)).await;
+            let msg = format!("Failover ({reason}) found no healthy transports; retrying");
+            tracing::error!("{msg}");
+            metrics.push_event(msg).await;
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_switch_transport(
+    target: Option<TransportKind>,
+    active_lock: &Arc<RwLock<Option<ActivePool>>>,
+    failover_mutex: &Arc<Mutex<FailoverGate>>,
+    generation_counter: &Arc<AtomicU64>,
+    cfg: &Config,
+    psk: &[u8; 32],
+    metrics: &Arc<SharedMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> std::result::Result<String, String> {
+    if cfg.mode == TunnelMode::Reverse {
+        return Err("Switch transport is initiated by Exit in reverse mode".to_string());
+    }
+    let mut shutdown_wait = shutdown_rx.clone();
+    let mut gate = tokio::select! {
+        g = failover_mutex.lock() => g,
+        _ = wait_shutdown(&mut shutdown_wait) => return Err("shutting down".to_string()),
+    };
+
+    let current_snap = {
+        let guard = active_lock.read().await;
+        guard.as_ref().map(|p| (p.exit_host.clone(), p.kind))
+    };
+    let active_host = current_snap
+        .as_ref()
+        .map(|(h, _)| h.clone())
+        .or_else(|| candidate_exit_hosts(cfg).into_iter().next())
+        .ok_or_else(|| "no exit_host configured".to_string())?;
+
+    let selected = match target {
+        Some(kind) => {
+            let (transports, _) = effective_transports(cfg, psk, metrics).await;
+            let matching: Vec<(usize, TransportEndpoint)> = transports
+                .into_iter()
+                .enumerate()
+                .filter(|(_, ep)| ep.kind == kind)
+                .collect();
+
+            if matching.is_empty() {
+                return Err(format!("no configured endpoints for transport {kind}"));
+            }
+
+            let futs = matching.into_iter().map(|(idx, ep)| {
+                let host = active_host.clone();
+                async move {
+                    let (res, mux_opt) = probe_endpoint(&host, &ep, psk, &cfg.probe).await;
+                    (idx, ep, res, mux_opt)
+                }
+            });
+
+            let candidates = futures::future::join_all(futs).await;
+            let mut last_err: Option<String> = None;
+            let mut healthy: Vec<(usize, TransportEndpoint, ProbeResult, MuxClient)> = Vec::new();
+
+            for (idx, ep, res, mux_opt) in candidates {
+                if res.ok {
+                    if let Some(mux) = mux_opt {
+                        healthy.push((idx, ep, res, mux));
+                    }
+                } else if let Some(err) = res.error {
+                    last_err = Some(err);
+                }
+            }
+
+            if healthy.is_empty() {
+                let reason = last_err.unwrap_or_else(|| "probe failed".to_string());
+                let msg = format!("Switch to {kind} failed: {reason}");
+                metrics.push_event(msg.clone()).await;
+                return Err(msg);
+            }
+
+            healthy.sort_by(|a, b| {
+                let score_diff = a.2.score.abs_diff(b.2.score);
+                if score_diff <= 5 {
+                    a.0.cmp(&b.0)
+                } else {
+                    b.2.score.cmp(&a.2.score)
+                }
+            });
+
+            let (_, ep, res, first_mux) = healthy.remove(0);
+            let pool = build_active_pool(&active_host, ep, first_mux, psk, cfg, 0).await;
+            Some((pool, res))
+        }
+        None => {
+            let previous_kind = current_snap.as_ref().map(|(_, k)| *k);
+            select_best_pool_multi(
+                cfg,
+                psk,
+                &cfg.probe,
+                Some(&active_host),
+                previous_kind,
+                metrics,
+            )
+            .await
+        }
+    };
+
+    match selected {
+        Some((mut new_pool, probe_res)) => {
+            gate.last_all_failed = None;
+            new_pool.generation = generation_counter.fetch_add(1, Ordering::Relaxed);
+            let old_pool = {
+                let mut guard = active_lock.write().await;
+                guard.replace(new_pool.clone())
+            };
+            if let Some(old) = old_pool {
+                retire_pool_sessions(old.sessions, shutdown_rx);
+            }
+
+            metrics
+                .set_active_exit_host(Some(new_pool.exit_host.clone()))
+                .await;
+            metrics
+                .set_active_transport(Some(new_pool.kind), Some(new_pool.endpoint.port))
+                .await;
+            metrics
+                .set_pool_status(new_pool.healthy_count(), cfg.pool.size.max(1))
+                .await;
+            metrics.set_last_probe(probe_res.clone()).await;
+            metrics.failovers_total.fetch_add(1, Ordering::Relaxed);
+
+            let label = match target {
+                Some(_) => "Manual switch",
+                None => "Manual failover",
+            };
+            let msg = format!(
+                "{label}: switched to {} ({} port {}, {}/{} pool, p95={:.1}ms, score={})",
+                new_pool.exit_host,
+                new_pool.kind,
+                new_pool.endpoint.port,
+                new_pool.healthy_count(),
+                cfg.pool.size.max(1),
+                probe_res.p95_ms,
+                probe_res.score
+            );
+            tracing::info!("{msg}");
+            metrics.push_event(msg.clone()).await;
+            ops::spawn_telegram_alert(&cfg.alerts, format!("[HopGuard] {msg}"));
+            Ok(msg)
+        }
+        None => {
+            let msg = "Manual switch failed: no healthy transports available".to_string();
+            tracing::warn!("{msg}");
+            metrics.push_event(msg.clone()).await;
+            Err(msg)
+        }
+    }
+}
+
+async fn handle_rotate_pool(
+    active_lock: &Arc<RwLock<Option<ActivePool>>>,
+    failover_mutex: &Arc<Mutex<FailoverGate>>,
+    generation_counter: &Arc<AtomicU64>,
+    cfg: &Config,
+    psk: &[u8; 32],
+    metrics: &Arc<SharedMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> std::result::Result<String, String> {
+    if cfg.mode == TunnelMode::Reverse {
+        return Err("Pool rotation is controlled by Exit in reverse mode".to_string());
+    }
+    let mut shutdown_wait = shutdown_rx.clone();
+    let _guard = tokio::select! {
+        g = failover_mutex.lock() => g,
+        _ = wait_shutdown(&mut shutdown_wait) => return Err("shutting down".to_string()),
+    };
+    let current = active_lock.read().await.clone();
+    let Some(pool) = current else {
+        return Err("no active tunnel pool to rotate".to_string());
+    };
+
+    let target_size = cfg.pool.size.max(1);
+    let timeout = Duration::from_secs(cfg.probe.timeout_secs.max(1));
+    let futs =
+        (0..target_size).map(|_| dial_pool_session(&pool.exit_host, &pool.endpoint, psk, timeout));
+    let new_sessions: Vec<PooledSession> = futures::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+
+    if new_sessions.is_empty() {
+        let msg = format!(
+            "Pool rotation failed: 0/{target_size} dials succeeded for {} port {}",
+            pool.kind, pool.endpoint.port
+        );
+        tracing::warn!("{msg}");
+        metrics.push_event(msg.clone()).await;
+        return Err(msg);
+    }
+
+    let healthy = new_sessions.len();
+    let old_sessions = {
+        let mut guard = active_lock.write().await;
+        if let Some(ref mut p) = *guard {
+            p.generation = generation_counter.fetch_add(1, Ordering::Relaxed);
+            std::mem::replace(&mut p.sessions, new_sessions)
+        } else {
+            return Err("active tunnel pool disappeared during rotation".to_string());
+        }
+    };
+
+    retire_pool_sessions(old_sessions, shutdown_rx);
+    metrics.set_pool_status(healthy, target_size).await;
+
+    let msg = format!("Rotated tunnel pool ({healthy}/{target_size} healthy)");
+    tracing::info!("{msg}");
+    metrics.push_event(msg.clone()).await;
+    Ok(msg)
+}
+
+async fn try_open_on_pool(
+    pool: &ActivePool,
+    target_host: &str,
+    target_port: u16,
+    kind: ForwardStreamKind,
+) -> Option<(MuxStream, u64)> {
+    let len = pool.sessions.len();
+    if len == 0 {
+        return None;
+    }
+
+    let start = pool.rr_cursor.fetch_add(1, Ordering::Relaxed);
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        let sess = &pool.sessions[idx];
+        if sess.mux.is_closed() {
+            continue;
+        }
+        let res = match kind {
+            ForwardStreamKind::Tcp => sess.mux.open_forward_stream(target_host, target_port).await,
+            ForwardStreamKind::Udp => {
+                sess.mux
+                    .open_udp_forward_stream(target_host, target_port)
+                    .await
+            }
+            ForwardStreamKind::Socks5 => {
+                sess.mux.open_socks5_stream(target_host, target_port).await
+            }
+        };
+        if let Ok(stream) = res {
+            return Some((stream, pool.generation));
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_mux_stream_with_failover(
+    active_lock: &Arc<RwLock<Option<ActivePool>>>,
+    failover_mutex: &Arc<Mutex<FailoverGate>>,
+    generation_counter: &Arc<AtomicU64>,
+    cfg: &Config,
+    psk: &[u8; 32],
+    metrics: &Arc<SharedMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+    target_host: &str,
+    target_port: u16,
+    kind: ForwardStreamKind,
+) -> Option<(MuxStream, u64)> {
+    let mut rx = shutdown_rx.clone();
+    tokio::select! {
+        _ = wait_shutdown(&mut rx) => None,
+        res = async {
+            let pool_opt = active_lock.read().await.clone();
+            let failed_gen = pool_opt.as_ref().map(|p| p.generation);
+            if let Some(ref pool) = pool_opt {
+                if let Some(res) = try_open_on_pool(pool, target_host, target_port, kind).await {
+                    return Some(res);
+                }
+            }
+
+            if cfg.mode == TunnelMode::Reverse {
+                return None;
+            }
+
+            if let Some(recovered) = perform_failover(
+                active_lock,
+                failover_mutex,
+                generation_counter,
+                failed_gen,
+                cfg,
+                psk,
+                metrics,
+                shutdown_rx,
+                "on-demand stream recovery",
+            )
+            .await
+            {
+                return try_open_on_pool(&recovered, target_host, target_port, kind).await;
+            }
+
+            None
+        } => res,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_transition_hop_port(
+    cfg: &Config,
+    psk: &[u8; 32],
+    last_hop_port: &mut Option<u16>,
+    active_lock: &Arc<RwLock<Option<ActivePool>>>,
+    failover_mutex: &Arc<Mutex<FailoverGate>>,
+    generation_counter: &Arc<AtomicU64>,
+    metrics: &Arc<SharedMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> bool {
+    if !cfg.port_hop.enabled || cfg.mode == TunnelMode::Reverse {
+        return false;
+    }
+
+    let cur_win = cfg.port_hop.current_window();
+    let new_hop_port = cfg.port_hop.derive_port(psk, cur_win);
+    metrics.set_port_hop_active(Some(new_hop_port)).await;
+
+    let Some(prev_port) = *last_hop_port else {
+        *last_hop_port = Some(new_hop_port);
+        return false;
+    };
+    if new_hop_port == prev_port {
+        return false;
+    }
+
+    let current = active_lock.read().await.clone();
+    let Some(pool) = current else {
+        *last_hop_port = Some(new_hop_port);
+        return false;
+    };
+    if pool.kind != TransportKind::TcpTls || pool.endpoint.port != prev_port {
+        *last_hop_port = Some(new_hop_port);
+        return false;
+    }
+
+    let mut shutdown_wait = shutdown_rx.clone();
+    let _guard = tokio::select! {
+        g = failover_mutex.lock() => g,
+        _ = wait_shutdown(&mut shutdown_wait) => return false,
+    };
+    let still_on_prev = {
+        let guard = active_lock.read().await;
+        guard
+            .as_ref()
+            .map(|p| p.generation == pool.generation && p.endpoint.port == prev_port)
+            .unwrap_or(false)
+    };
+    if !still_on_prev {
+        return false;
+    }
+
+    let new_ep = hop_endpoint(cfg, new_hop_port);
+    let (probe_res, mux_opt) = probe_endpoint(&pool.exit_host, &new_ep, psk, &cfg.probe).await;
+    if probe_res.ok {
+        if let Some(first_mux) = mux_opt {
+            *last_hop_port = Some(new_hop_port);
+            let new_gen = generation_counter.fetch_add(1, Ordering::Relaxed);
+            let new_pool =
+                build_active_pool(&pool.exit_host, new_ep, first_mux, psk, cfg, new_gen).await;
+            let old_pool = {
+                let mut guard = active_lock.write().await;
+                guard.replace(new_pool.clone())
+            };
+            if let Some(old) = old_pool {
+                retire_pool_sessions(old.sessions, shutdown_rx);
+            }
+
+            metrics
+                .set_active_transport(Some(new_pool.kind), Some(new_pool.endpoint.port))
+                .await;
+            metrics
+                .set_pool_status(new_pool.healthy_count(), cfg.pool.size.max(1))
+                .await;
+            metrics
+                .replace_hop_probe_result(prev_port, probe_res.clone())
+                .await;
+
+            let msg = format!(
+                "Port-hop rotated to tcp-tls port {new_hop_port} (window {cur_win}, {}/{} pool)",
+                new_pool.healthy_count(),
+                cfg.pool.size.max(1)
+            );
+            tracing::info!("{msg}");
+            metrics.push_event(msg).await;
+            return true;
+        }
+    }
+
+    false
+}
+
+async fn maintain_pool_slots(
+    cfg: &Config,
+    psk: &[u8; 32],
+    pool: &ActivePool,
+    active_lock: &Arc<RwLock<Option<ActivePool>>>,
+    failover_mutex: &Arc<Mutex<FailoverGate>>,
+    metrics: &Arc<SharedMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let target_size = cfg.pool.size.max(1);
+    let max_age = cfg.pool.max_session_age_secs;
+
+    let mut replace_indices = Vec::new();
+    for (idx, sess) in pool.sessions.iter().enumerate() {
+        let aged = max_age > 0 && sess.created_at.elapsed().as_secs() >= max_age;
+        if sess.mux.is_closed() || aged {
+            replace_indices.push(idx);
+        }
+    }
+    let missing = target_size.saturating_sub(pool.sessions.len());
+    let total_needed = replace_indices.len() + missing;
+
+    if total_needed == 0 {
+        metrics
+            .set_pool_status(pool.healthy_count(), target_size)
+            .await;
+        return;
+    }
+
+    let timeout = Duration::from_secs(cfg.probe.timeout_secs.max(1));
+    let futs =
+        (0..total_needed).map(|_| dial_pool_session(&pool.exit_host, &pool.endpoint, psk, timeout));
+    let mut shutdown_wait = shutdown_rx.clone();
+    let mut replacements: Vec<PooledSession> = tokio::select! {
+        _ = wait_shutdown(&mut shutdown_wait) => return,
+        res = futures::future::join_all(futs) => res.into_iter().flatten().collect(),
+    };
+
+    if replacements.is_empty() {
+        let cur_healthy = active_lock
+            .read()
+            .await
+            .as_ref()
+            .map(|p| p.healthy_count())
+            .unwrap_or(0);
+        metrics.set_pool_status(cur_healthy, target_size).await;
+        return;
+    }
+
+    let _guard = tokio::select! {
+        g = failover_mutex.lock() => g,
+        _ = wait_shutdown(&mut shutdown_wait) => {
+            retire_pool_sessions(replacements, shutdown_rx);
+            return;
+        }
+    };
+    let mut retired = Vec::new();
+    let mut rotated_count = 0usize;
+    let mut updated_healthy = None;
+
+    {
+        let mut guard = active_lock.write().await;
+        if let Some(ref mut cur_pool) = *guard {
+            if cur_pool.generation == pool.generation {
+                for idx in replace_indices {
+                    if idx < cur_pool.sessions.len() {
+                        if let Some(new_sess) = replacements.pop() {
+                            let old_sess = std::mem::replace(&mut cur_pool.sessions[idx], new_sess);
+                            retired.push(old_sess);
+                            rotated_count += 1;
+                        }
+                    }
+                }
+                while cur_pool.sessions.len() < target_size {
+                    if let Some(new_sess) = replacements.pop() {
+                        cur_pool.sessions.push(new_sess);
+                        rotated_count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                updated_healthy = Some(cur_pool.healthy_count());
+            }
+        }
+    }
+
+    retire_pool_sessions(retired, shutdown_rx);
+    if !replacements.is_empty() {
+        retire_pool_sessions(replacements, shutdown_rx);
+    }
+
+    if let Some(healthy) = updated_healthy {
+        metrics.set_pool_status(healthy, target_size).await;
+        if rotated_count > 0 {
+            tracing::debug!(
+                transport = %pool.kind,
+                port = pool.endpoint.port,
+                rotated = rotated_count,
+                healthy,
+                target_size,
+                "maintained entry tunnel pool slots"
+            );
+        }
+    }
+}
+
+pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
+    cfg.validate()?;
+    if !cfg.role.is_entry() {
+        return Err(anyhow!("start_entry called with non-entry config"));
+    }
+
+    let psk = cfg.psk_bytes()?;
+    let cfg = Arc::new(cfg);
+    let live_cfg = Arc::new(std::sync::RwLock::new(Arc::clone(&cfg)));
+    let limiter = TrafficLimiter::new(
+        cfg.limits.max_conns_per_ip,
+        cfg.limits.max_kbps_per_conn,
+        cfg.limits.max_daily_gb,
+    );
+    let metrics = SharedMetrics::new("entry");
+    metrics.set_tunnel_mode(cfg.mode.to_string()).await;
+    metrics.set_forwards(cfg.forwards.clone()).await;
+    metrics.set_backup_exits(cfg.backup_exits.clone()).await;
+    if let Ok(tok) = cfg.encode_token() {
+        metrics.set_pairing_token(Some(tok)).await;
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(32);
+    let metrics_addr = spawn_metrics_server(
+        &cfg.metrics_addr,
+        Arc::clone(&metrics),
+        Some(control_tx.clone()),
+        shutdown_rx.clone(),
+    )
+    .await?;
+
+    let active_lock: Arc<RwLock<Option<ActivePool>>> = Arc::new(RwLock::new(None));
+    let failover_mutex = Arc::new(Mutex::new(FailoverGate {
+        last_all_failed: None,
+    }));
+    let generation_counter = Arc::new(AtomicU64::new(1));
+    let client_conn_sem = Arc::new(Semaphore::new(CLIENT_CONCURRENCY_LIMIT));
+    let mut bound_reverse_transports = Vec::new();
+    let mut initial_hop_port = None;
+
+    if cfg.mode == TunnelMode::Reverse {
+        let replay_cache = Arc::new(ReplayCache::new());
+        let pre_auth_sem = Arc::new(Semaphore::new(PRE_AUTH_CONCURRENCY_LIMIT));
+        let target_size = cfg.pool.size.max(1);
+        metrics.set_pool_status(0, target_size).await;
+
+        for ep in &cfg.transports {
+            let acceptor = TransportAcceptor::bind_on(cfg.bind_ip.as_deref(), ep).await?;
+            let actual_port = acceptor.local_addr()?.port();
+            let (listener, upgrader) = acceptor.into_parts();
+            let upgrader = Arc::new(upgrader);
+            let mut bound_ep = ep.clone();
+            bound_ep.port = actual_port;
+            bound_reverse_transports.push(bound_ep.clone());
+
+            let active_lock = Arc::clone(&active_lock);
+            let generation_counter = Arc::clone(&generation_counter);
+            let metrics = Arc::clone(&metrics);
+            let replay_cache = Arc::clone(&replay_cache);
+            let pre_auth_sem = Arc::clone(&pre_auth_sem);
+            let shutdown_handle = shutdown_rx.clone();
+            let mut rx = shutdown_rx.clone();
+
+            tracing::info!(
+                transport = %ep.kind,
+                port = actual_port,
+                "entry reverse-dial listener ready"
+            );
+            metrics
+                .push_event(format!(
+                    "reverse listener ready on {} port {actual_port}",
+                    ep.kind
+                ))
+                .await;
+
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = wait_shutdown(&mut rx) => break,
+                        accept_res = listener.accept() => {
+                            let (tcp, peer) = match accept_res {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        transport = %bound_ep.kind,
+                                        port = bound_ep.port,
+                                        error = %e,
+                                        "entry reverse listener accept error; retrying"
+                                    );
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                        _ = wait_shutdown(&mut rx) => break,
+                                    }
+                                    continue;
+                                }
+                            };
+                            let Ok(permit) = Arc::clone(&pre_auth_sem).try_acquire_owned() else {
+                                tracing::warn!(
+                                    peer = %peer,
+                                    transport = %bound_ep.kind,
+                                    "entry reverse pre-auth concurrency limit reached; dropping"
+                                );
+                                continue;
+                            };
+                            transport::configure_tcp_socket(&tcp);
+
+                            let upgrader = Arc::clone(&upgrader);
+                            let active_lock = Arc::clone(&active_lock);
+                            let generation_counter = Arc::clone(&generation_counter);
+                            let metrics = Arc::clone(&metrics);
+                            let replay_cache = Arc::clone(&replay_cache);
+                            let shutdown_handle = shutdown_handle.clone();
+                            let mut task_rx = shutdown_handle.clone();
+                            let ep_clone = bound_ep.clone();
+
+                            tokio::spawn(async move {
+                                let stream = tokio::select! {
+                                    _ = wait_shutdown(&mut task_rx) => return,
+                                    res = upgrader.upgrade_and_auth_with_replay(tcp, &psk, Some(&replay_cache)) => {
+                                        match res {
+                                            Ok(s) => s,
+                                            Err(e) => {
+                                                tracing::debug!(peer = %peer, transport = %ep_clone.kind, error = %e, "rejected reverse connection");
+                                                return;
+                                            }
+                                        }
+                                    }
+                                };
+                                drop(permit);
+                                drop(upgrader);
+
+                                if *task_rx.borrow() {
+                                    return;
+                                }
+
+                                let new_sess = PooledSession {
+                                    id: next_session_id(),
+                                    mux: MuxClient::spawn(stream),
+                                    endpoint: ep_clone.clone(),
+                                    created_at: Instant::now(),
+                                };
+                                let peer_ip = peer.ip().to_string();
+                                let mut retired = Vec::new();
+                                let healthy = {
+                                    let mut guard = active_lock.write().await;
+                                    match *guard {
+                                        Some(ref mut pool) => {
+                                            pool.sessions.retain(|s| !s.mux.is_closed());
+                                            while pool.sessions.len() >= target_size {
+                                                retired.push(pool.sessions.remove(0));
+                                            }
+                                            pool.sessions.push(new_sess);
+                                            pool.exit_host = peer_ip.clone();
+                                            pool.kind = ep_clone.kind;
+                                            pool.endpoint = ep_clone.clone();
+                                            pool.healthy_count()
+                                        }
+                                        None => {
+                                            let gen = generation_counter.fetch_add(1, Ordering::Relaxed);
+                                            *guard = Some(ActivePool {
+                                                generation: gen,
+                                                exit_host: peer_ip.clone(),
+                                                kind: ep_clone.kind,
+                                                endpoint: ep_clone.clone(),
+                                                sessions: vec![new_sess],
+                                                rr_cursor: Arc::new(AtomicUsize::new(0)),
+                                            });
+                                            1
+                                        }
+                                    }
+                                };
+                                retire_pool_sessions(retired, &shutdown_handle);
+
+                                metrics.set_active_exit_host(Some(peer_ip.clone())).await;
+                                metrics
+                                    .set_active_transport(Some(ep_clone.kind), Some(ep_clone.port))
+                                    .await;
+                                metrics.set_pool_status(healthy, target_size).await;
+                                metrics
+                                    .push_event(format!(
+                                        "Reverse tunnel connected from {peer_ip} via {} port {} ({healthy}/{target_size} pool)",
+                                        ep_clone.kind, ep_clone.port
+                                    ))
+                                    .await;
+                            });
+                        }
+                    }
+                }
+            });
+        }
+    } else {
+        let (_, hop_opt) = effective_transports(&cfg, &psk, &metrics).await;
+        initial_hop_port = hop_opt;
+        if let Some((mut pool, probe_res)) =
+            select_best_pool_multi(&cfg, &psk, &cfg.probe, None, None, &metrics).await
+        {
+            pool.generation = generation_counter.fetch_add(1, Ordering::Relaxed);
+            let healthy = pool.healthy_count();
+            let target_size = cfg.pool.size.max(1);
+            metrics
+                .set_active_exit_host(Some(pool.exit_host.clone()))
+                .await;
+            metrics
+                .set_active_transport(Some(pool.kind), Some(pool.endpoint.port))
+                .await;
+            metrics.set_pool_status(healthy, target_size).await;
+            metrics.set_last_probe(probe_res.clone()).await;
+            let msg = format!(
+                "Initial tunnel to {} via {} port {} ({healthy}/{target_size} pool, p95={:.1}ms, score={})",
+                pool.exit_host, pool.kind, pool.endpoint.port, probe_res.p95_ms, probe_res.score
+            );
+            tracing::info!("{msg}");
+            metrics.push_event(msg).await;
+            *active_lock.write().await = Some(pool);
+        } else {
+            metrics.set_pool_status(0, cfg.pool.size.max(1)).await;
+            tracing::warn!("No healthy Exit transport at startup; self-healing loop will retry");
+            metrics
+                .push_event("no healthy transport at startup; retrying in background")
+                .await;
+        }
+    }
+
+    // Background health probe, pool maintenance, port-hop rotation, & failover loop
+    {
+        let live_cfg = Arc::clone(&live_cfg);
+        let initial_cfg = Arc::clone(&cfg);
+        let active_lock = Arc::clone(&active_lock);
+        let failover_mutex = Arc::clone(&failover_mutex);
+        let generation_counter = Arc::clone(&generation_counter);
+        let metrics = Arc::clone(&metrics);
+        let shutdown_handle = shutdown_rx.clone();
+        let mut rx = shutdown_rx.clone();
+
+        tokio::spawn(async move {
+            let interval_secs = initial_cfg.probe.interval_secs.max(1);
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+
+            let mut hop_ticker =
+                if initial_cfg.port_hop.enabled && initial_cfg.mode == TunnelMode::Direct {
+                    let hop_check_secs = (initial_cfg.port_hop.interval_secs / 4).clamp(1, 15);
+                    let mut t = tokio::time::interval(Duration::from_secs(hop_check_secs));
+                    t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    t.tick().await;
+                    Some(t)
+                } else {
+                    None
+                };
+
+            let mut consecutive_failures: u32 = 0;
+            let mut probe_session_cursor: usize = 0;
+            let mut last_hop_port = initial_hop_port;
+
+            loop {
+                let cfg = read_live_cfg(&live_cfg);
+                tokio::select! {
+                    _ = wait_shutdown(&mut rx) => {
+                        let _ = active_lock.write().await.take();
+                        break;
+                    }
+                    _ = async {
+                        match hop_ticker.as_mut() {
+                            Some(t) => { t.tick().await; }
+                            None => futures::future::pending::<()>().await,
+                        }
+                    } => {
+                        if maybe_transition_hop_port(
+                            &cfg,
+                            &psk,
+                            &mut last_hop_port,
+                            &active_lock,
+                            &failover_mutex,
+                            &generation_counter,
+                            &metrics,
+                            &shutdown_handle,
+                        ).await {
+                            consecutive_failures = 0;
+                            probe_session_cursor = 0;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if cfg.mode == TunnelMode::Reverse {
+                            let target_size = cfg.pool.size.max(1);
+                            let (picked, healthy_count) = {
+                                let mut guard = active_lock.write().await;
+                                if let Some(ref mut pool) = *guard {
+                                    pool.sessions.retain(|s| !s.mux.is_closed());
+                                    let len = pool.sessions.len();
+                                    if len == 0 {
+                                        *guard = None;
+                                        (None, 0)
+                                    } else {
+                                        let idx = probe_session_cursor % len;
+                                        probe_session_cursor = idx.wrapping_add(1);
+                                        let sess = pool.sessions[idx].clone();
+                                        pool.kind = sess.endpoint.kind;
+                                        pool.endpoint = sess.endpoint.clone();
+                                        (Some(sess), len)
+                                    }
+                                } else {
+                                    (None, 0)
+                                }
+                            };
+                            metrics.set_pool_status(healthy_count, target_size).await;
+                            if let Some(sess) = picked {
+                                metrics
+                                    .set_active_transport(Some(sess.endpoint.kind), Some(sess.endpoint.port))
+                                    .await;
+                                let probe_res = tokio::select! {
+                                    _ = wait_shutdown(&mut rx) => {
+                                        let _ = active_lock.write().await.take();
+                                        break;
+                                    }
+                                    r = probe_existing_mux(
+                                        &sess.mux,
+                                        sess.endpoint.kind,
+                                        sess.endpoint.port,
+                                        &cfg.probe,
+                                    ) => r,
+                                };
+                                let failed = match probe_res {
+                                    Ok(res) => {
+                                        let ok = res.ok;
+                                        metrics.set_last_probe(res).await;
+                                        !ok
+                                    }
+                                    Err(_) => {
+                                        metrics.probes_fail.fetch_add(1, Ordering::Relaxed);
+                                        true
+                                    }
+                                };
+                                if failed {
+                                    let remaining = {
+                                        let mut guard = active_lock.write().await;
+                                        if let Some(ref mut pool) = *guard {
+                                            if let Some(pos) = pool.sessions.iter().position(|s| s.id == sess.id) {
+                                                let dead = pool.sessions.remove(pos);
+                                                retire_mux_client(dead.mux, shutdown_handle.clone());
+                                            }
+                                            let rem = pool.healthy_count();
+                                            if rem == 0 {
+                                                *guard = None;
+                                            }
+                                            rem
+                                        } else {
+                                            0
+                                        }
+                                    };
+                                    metrics.set_pool_status(remaining, target_size).await;
+                                    if remaining == 0 {
+                                        metrics.set_active_transport(None, None).await;
+                                        metrics.set_active_exit_host(None).await;
+                                    }
+                                }
+                            } else {
+                                metrics.set_active_transport(None, None).await;
+                                metrics.set_active_exit_host(None).await;
+                            }
+                            continue;
+                        }
+
+                        let current = active_lock.read().await.clone();
+                        let failed_gen = current.as_ref().map(|p| p.generation);
+
+                        let needs_failover = match current {
+                            None => {
+                                consecutive_failures = cfg.probe.fail_threshold;
+                                Some("no active session".to_string())
+                            }
+                            Some(ref pool) => {
+                                let len = pool.sessions.len();
+                                let start = if len > 0 { probe_session_cursor % len } else { 0 };
+                                let picked = (0..len).find_map(|offset| {
+                                    let idx = (start + offset) % len;
+                                    let s = &pool.sessions[idx];
+                                    if !s.mux.is_closed() {
+                                        Some((idx, s.clone()))
+                                    } else {
+                                        None
+                                    }
+                                });
+                                match picked {
+                                    None => {
+                                        consecutive_failures = cfg.probe.fail_threshold;
+                                        Some(format!("{} pool exhausted", pool.kind))
+                                    }
+                                    Some((idx, sess)) => {
+                                        probe_session_cursor = idx.wrapping_add(1);
+                                        let probe_out = tokio::select! {
+                                            _ = wait_shutdown(&mut rx) => {
+                                                let _ = active_lock.write().await.take();
+                                                break;
+                                            }
+                                            r = probe_existing_mux(
+                                                &sess.mux,
+                                                sess.endpoint.kind,
+                                                sess.endpoint.port,
+                                                &cfg.probe,
+                                            ) => r,
+                                        };
+                                        match probe_out {
+                                            Ok(res) => {
+                                                let ok = res.ok;
+                                                let cutoff = res.cutoff_at;
+                                                let err = res.error.clone();
+                                                metrics.set_last_probe(res).await;
+                                                if ok {
+                                                    consecutive_failures = 0;
+                                                    maintain_pool_slots(
+                                                        &cfg,
+                                                        &psk,
+                                                        pool,
+                                                        &active_lock,
+                                                        &failover_mutex,
+                                                        &metrics,
+                                                        &shutdown_handle,
+                                                    )
+                                                    .await;
+                                                    None
+                                                } else {
+                                                    consecutive_failures += 1;
+                                                    let detail = cutoff
+                                                        .map(|c| format!("cutoff@{c}"))
+                                                        .or(err)
+                                                        .unwrap_or_else(|| "probe failed".to_string());
+                                                    let (remaining_healthy, updated_pool) = {
+                                                        let mut guard = active_lock.write().await;
+                                                        if let Some(ref mut cur_pool) = *guard {
+                                                            if cur_pool.generation == pool.generation {
+                                                                if let Some(pos) = cur_pool.sessions.iter().position(|s| s.id == sess.id) {
+                                                                    let dead = cur_pool.sessions.remove(pos);
+                                                                    retire_mux_client(dead.mux, shutdown_handle.clone());
+                                                                }
+                                                                (cur_pool.healthy_count(), Some(cur_pool.clone()))
+                                                            } else {
+                                                                (cur_pool.healthy_count(), None)
+                                                            }
+                                                        } else {
+                                                            (0, None)
+                                                        }
+                                                    };
+                                                    metrics
+                                                        .set_pool_status(remaining_healthy, cfg.pool.size.max(1))
+                                                        .await;
+                                                    tracing::warn!(
+                                                        transport = %pool.kind,
+                                                        slot = idx,
+                                                        remaining_healthy,
+                                                        failures = consecutive_failures,
+                                                        threshold = cfg.probe.fail_threshold,
+                                                        detail = %detail,
+                                                        "sustained probe failed; retired session"
+                                                    );
+                                                    if consecutive_failures >= cfg.probe.fail_threshold || remaining_healthy == 0 {
+                                                        Some(detail)
+                                                    } else {
+                                                        if let Some(ref p) = updated_pool {
+                                                            maintain_pool_slots(
+                                                                &cfg,
+                                                                &psk,
+                                                                p,
+                                                                &active_lock,
+                                                                &failover_mutex,
+                                                                &metrics,
+                                                                &shutdown_handle,
+                                                            )
+                                                            .await;
+                                                        }
+                                                        None
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                consecutive_failures += 1;
+                                                metrics.probes_fail.fetch_add(1, Ordering::Relaxed);
+                                                let (remaining_healthy, updated_pool) = {
+                                                    let mut guard = active_lock.write().await;
+                                                    if let Some(ref mut cur_pool) = *guard {
+                                                        if cur_pool.generation == pool.generation {
+                                                            if let Some(pos) = cur_pool.sessions.iter().position(|s| s.id == sess.id) {
+                                                                let dead = cur_pool.sessions.remove(pos);
+                                                                retire_mux_client(dead.mux, shutdown_handle.clone());
+                                                            }
+                                                            (cur_pool.healthy_count(), Some(cur_pool.clone()))
+                                                        } else {
+                                                            (cur_pool.healthy_count(), None)
+                                                        }
+                                                    } else {
+                                                        (0, None)
+                                                    }
+                                                };
+                                                metrics
+                                                    .set_pool_status(remaining_healthy, cfg.pool.size.max(1))
+                                                    .await;
+                                                tracing::warn!(
+                                                    transport = %pool.kind,
+                                                    slot = idx,
+                                                    remaining_healthy,
+                                                    failures = consecutive_failures,
+                                                    error = %e,
+                                                    "probe stream error; retired session"
+                                                );
+                                                if consecutive_failures >= cfg.probe.fail_threshold || remaining_healthy == 0 {
+                                                    Some(e.to_string())
+                                                } else {
+                                                    if let Some(ref p) = updated_pool {
+                                                        maintain_pool_slots(
+                                                            &cfg,
+                                                            &psk,
+                                                            p,
+                                                            &active_lock,
+                                                            &failover_mutex,
+                                                            &metrics,
+                                                            &shutdown_handle,
+                                                        )
+                                                        .await;
+                                                    }
+                                                    None
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+
+                        if let Some(reason) = needs_failover {
+                            if perform_failover(
+                                &active_lock,
+                                &failover_mutex,
+                                &generation_counter,
+                                failed_gen,
+                                &cfg,
+                                &psk,
+                                &metrics,
+                                &shutdown_handle,
+                                &reason,
+                            )
+                            .await
+                            .is_some()
+                            {
+                                consecutive_failures = 0;
+                                probe_session_cursor = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Background control-plane command handler
+    {
+        let live_cfg = Arc::clone(&live_cfg);
+        let active_lock = Arc::clone(&active_lock);
+        let failover_mutex = Arc::clone(&failover_mutex);
+        let generation_counter = Arc::clone(&generation_counter);
+        let metrics = Arc::clone(&metrics);
+        let shutdown_handle = shutdown_rx.clone();
+        let mut rx = shutdown_rx.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let cfg = read_live_cfg(&live_cfg);
+                tokio::select! {
+                    _ = wait_shutdown(&mut rx) => {
+                        break;
+                    }
+                    cmd = control_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            break;
+                        };
+                        let cmd_fut = async {
+                            match cmd {
+                                ControlCommand::ProbeNow(reply) => {
+                                    if cfg.mode == TunnelMode::Reverse {
+                                        let current = active_lock.read().await.clone();
+                                        let mut results = Vec::new();
+                                        if let Some(pool) = current {
+                                            let mut seen_eps = HashSet::new();
+                                            for sess in pool.sessions.iter().filter(|s| !s.mux.is_closed()) {
+                                                let key = (sess.endpoint.kind, sess.endpoint.port);
+                                                if !seen_eps.insert(key) {
+                                                    continue;
+                                                }
+                                                if let Ok(r) = probe_existing_mux(
+                                                    &sess.mux,
+                                                    sess.endpoint.kind,
+                                                    sess.endpoint.port,
+                                                    &cfg.probe,
+                                                ).await {
+                                                    results.push(r);
+                                                }
+                                            }
+                                        }
+                                        metrics.set_transport_results(results.clone()).await;
+                                        let _ = reply.send(results);
+                                    } else {
+                                        let active_host = active_lock
+                                            .read()
+                                            .await
+                                            .as_ref()
+                                            .map(|p| p.exit_host.clone())
+                                            .or_else(|| candidate_exit_hosts(&cfg).into_iter().next())
+                                            .unwrap_or_default();
+                                        let (transports, _) = effective_transports(&cfg, &psk, &metrics).await;
+                                        let results = probe::probe_all_transports(
+                                            &active_host,
+                                            &transports,
+                                            &psk,
+                                            &cfg.probe,
+                                        )
+                                        .await;
+                                        metrics.set_transport_results(results.clone()).await;
+                                        let _ = reply.send(results);
+                                    }
+                                }
+                                ControlCommand::SwitchTransport(target, reply) => {
+                                    let res = handle_switch_transport(
+                                        target,
+                                        &active_lock,
+                                        &failover_mutex,
+                                        &generation_counter,
+                                        &cfg,
+                                        &psk,
+                                        &metrics,
+                                        &shutdown_handle,
+                                    )
+                                    .await;
+                                    let _ = reply.send(res);
+                                }
+                                ControlCommand::RotatePool(reply) => {
+                                    let res = handle_rotate_pool(
+                                        &active_lock,
+                                        &failover_mutex,
+                                        &generation_counter,
+                                        &cfg,
+                                        &psk,
+                                        &metrics,
+                                        &shutdown_handle,
+                                    )
+                                    .await;
+                                    let _ = reply.send(res);
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            _ = wait_shutdown(&mut rx) => break,
+                            _ = cmd_fut => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Background 2-second RTT and throughput sampler
+    {
+        let metrics = Arc::clone(&metrics);
+        let mut rx = shutdown_rx.clone();
+
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+
+            let mut prev_tx = metrics.bytes_tx.load(Ordering::Relaxed);
+            let mut prev_rx = metrics.bytes_rx.load(Ordering::Relaxed);
+            let mut last_tick = tokio::time::Instant::now();
+
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown(&mut rx) => {
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let now = tokio::time::Instant::now();
+                        let elapsed_ms = (now.duration_since(last_tick).as_millis() as u64).max(1);
+                        last_tick = now;
+
+                        let cur_tx = metrics.bytes_tx.load(Ordering::Relaxed);
+                        let cur_rx = metrics.bytes_rx.load(Ordering::Relaxed);
+                        let delta_tx = cur_tx.saturating_sub(prev_tx);
+                        let delta_rx = cur_rx.saturating_sub(prev_rx);
+                        prev_tx = cur_tx;
+                        prev_rx = cur_rx;
+
+                        let tx_kbps = delta_tx.saturating_mul(1000) / elapsed_ms / 1024;
+                        let rx_kbps = delta_rx.saturating_mul(1000) / elapsed_ms / 1024;
+
+                        metrics.record_sample_from_last_probe(tx_kbps, rx_kbps).await;
+                    }
+                }
+            }
+        });
+    }
+
+    // Built-in optional authenticated SOCKS5 listener
+    let mut bound_socks5 = None;
+    if cfg.socks5.enabled {
+        let socks_addr = parse_bind_socket_addr(cfg.bind_ip.as_deref(), cfg.socks5.listen_port)?;
+        let listener = TcpListener::bind(socks_addr).await?;
+        let actual_socks = listener.local_addr()?;
+        bound_socks5 = Some(actual_socks);
+
+        let active_lock = Arc::clone(&active_lock);
+        let failover_mutex = Arc::clone(&failover_mutex);
+        let generation_counter = Arc::clone(&generation_counter);
+        let cfg = Arc::clone(&cfg);
+        let metrics = Arc::clone(&metrics);
+        let client_conn_sem = Arc::clone(&client_conn_sem);
+        let limiter = Arc::clone(&limiter);
+        let shutdown_handle = shutdown_rx.clone();
+        let mut rx = shutdown_rx.clone();
+
+        tracing::info!(listen = %actual_socks, "entry built-in SOCKS5 listener ready");
+        metrics
+            .push_event(format!("built-in SOCKS5 listening on {actual_socks}"))
+            .await;
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown(&mut rx) => break,
+                    accept_res = listener.accept() => {
+                        let (mut inbound, peer) = match accept_res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "entry SOCKS5 accept error; retrying");
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                    _ = wait_shutdown(&mut rx) => break,
+                                }
+                                continue;
+                            }
+                        };
+                        let Ok(permit) = Arc::clone(&client_conn_sem).try_acquire_owned() else {
+                            tracing::warn!(peer = %peer, "entry SOCKS5 connection limit reached; dropping");
+                            continue;
+                        };
+                        let ip_guard = match limiter.try_acquire_conn(peer.ip()) {
+                            Ok(g) => g,
+                            Err(rej) => {
+                                tracing::warn!(peer = %peer, reason = %rej, "entry SOCKS5 connection rejected by [limits]");
+                                continue;
+                            }
+                        };
+                        let _ = inbound.set_nodelay(true);
+                        let active_lock = Arc::clone(&active_lock);
+                        let failover_mutex = Arc::clone(&failover_mutex);
+                        let generation_counter = Arc::clone(&generation_counter);
+                        let cfg = Arc::clone(&cfg);
+                        let metrics = Arc::clone(&metrics);
+                        let limiter = Arc::clone(&limiter);
+                        let shutdown_handle = shutdown_handle.clone();
+                        let mut conn_shutdown = shutdown_handle.clone();
+
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ip_guard = ip_guard;
+                            let auth_pair = cfg
+                                .socks5
+                                .username
+                                .as_deref()
+                                .zip(cfg.socks5.password.as_deref());
+                            let neg_res = tokio::select! {
+                                _ = wait_shutdown(&mut conn_shutdown) => return,
+                                res = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    socks5::negotiate_socks5(&mut inbound, auth_pair),
+                                ) => res,
+                            };
+                            let Ok(Ok((target_host, target_port))) = neg_res else {
+                                return;
+                            };
+
+                            let Some((mut mux_stream, _)) = open_mux_stream_with_failover(
+                                &active_lock,
+                                &failover_mutex,
+                                &generation_counter,
+                                &cfg,
+                                &psk,
+                                &metrics,
+                                &shutdown_handle,
+                                &target_host,
+                                target_port,
+                                ForwardStreamKind::Socks5,
+                            )
+                            .await
+                            else {
+                                tracing::debug!(peer = %peer, host = %target_host, port = target_port, "no healthy mux stream for socks5");
+                                let _ = socks5::send_socks5_reply(&mut inbound, 0x05).await;
+                                return;
+                            };
+
+                            // Wait for Exit's 1-byte RFC 1928 connect status reply before telling the client.
+                            let mut rep_buf = [0u8; 1];
+                            let status_res = tokio::select! {
+                                _ = wait_shutdown(&mut conn_shutdown) => return,
+                                res = tokio::time::timeout(
+                                    SOCKS5_UPSTREAM_STATUS_TIMEOUT,
+                                    mux_stream.read_exact(&mut rep_buf),
+                                ) => res,
+                            };
+                            let rep = match status_res {
+                                Ok(Ok(_)) => rep_buf[0],
+                                Ok(Err(e)) => {
+                                    tracing::debug!(
+                                        peer = %peer,
+                                        host = %target_host,
+                                        port = target_port,
+                                        error = %e,
+                                        "socks5 upstream status read failed"
+                                    );
+                                    let _ = socks5::send_socks5_reply(&mut inbound, 0x05).await;
+                                    return;
+                                }
+                                Err(_) => {
+                                    tracing::debug!(
+                                        peer = %peer,
+                                        host = %target_host,
+                                        port = target_port,
+                                        "socks5 upstream status timed out"
+                                    );
+                                    let _ = socks5::send_socks5_reply(&mut inbound, 0x04).await;
+                                    return;
+                                }
+                            };
+
+                            if socks5::send_socks5_reply(&mut inbound, rep).await.is_err() {
+                                return;
+                            }
+                            if rep != 0x00 {
+                                return;
+                            }
+
+                            let _conn_guard = ActiveConnGuard::new(Arc::clone(&metrics));
+                            let mut limited_inbound = RateLimitedStream::new(inbound, limiter);
+                            let mut counted_mux = CountingStream::new(mux_stream, Arc::clone(&metrics));
+                            tokio::select! {
+                                _ = copy_bidirectional_with_sizes(
+                                    &mut limited_inbound,
+                                    &mut counted_mux,
+                                    COPY_BUF_SIZE,
+                                    COPY_BUF_SIZE,
+                                ) => {}
+                                _ = wait_shutdown(&mut conn_shutdown) => {}
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    let actual_socks5_port = bound_socks5
+        .map(|a| a.port())
+        .unwrap_or(cfg.socks5.listen_port);
+    metrics
+        .set_socks5_info(
+            cfg.socks5.enabled,
+            actual_socks5_port,
+            cfg.socks5.username.is_some(),
+        )
+        .await;
+
+    // Built-in optional authenticated HTTP / HTTPS CONNECT proxy listener
+    let mut bound_http_proxy = None;
+    if cfg.http_proxy.enabled {
+        let http_addr = parse_bind_socket_addr(cfg.bind_ip.as_deref(), cfg.http_proxy.listen_port)?;
+        let listener = TcpListener::bind(http_addr).await?;
+        let actual_http = listener.local_addr()?;
+        bound_http_proxy = Some(actual_http);
+
+        let active_lock = Arc::clone(&active_lock);
+        let failover_mutex = Arc::clone(&failover_mutex);
+        let generation_counter = Arc::clone(&generation_counter);
+        let live_cfg_http = Arc::clone(&live_cfg);
+        let metrics = Arc::clone(&metrics);
+        let client_conn_sem = Arc::clone(&client_conn_sem);
+        let limiter = Arc::clone(&limiter);
+        let shutdown_handle = shutdown_rx.clone();
+        let mut rx = shutdown_rx.clone();
+
+        tracing::info!(listen = %actual_http, "entry built-in HTTP proxy listener ready");
+        metrics
+            .push_event(format!("built-in HTTP proxy listening on {actual_http}"))
+            .await;
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown(&mut rx) => break,
+                    accept_res = listener.accept() => {
+                        let (mut inbound, peer) = match accept_res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "entry HTTP proxy accept error; retrying");
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                    _ = wait_shutdown(&mut rx) => break,
+                                }
+                                continue;
+                            }
+                        };
+                        let Ok(permit) = Arc::clone(&client_conn_sem).try_acquire_owned() else {
+                            tracing::warn!(peer = %peer, "entry HTTP proxy connection limit reached; dropping");
+                            continue;
+                        };
+                        let ip_guard = match limiter.try_acquire_conn(peer.ip()) {
+                            Ok(g) => g,
+                            Err(rej) => {
+                                tracing::warn!(peer = %peer, reason = %rej, "entry HTTP proxy rejected by [limits]");
+                                let _ = http_proxy::send_http_proxy_error(&mut inbound, 429, "Too Many Requests").await;
+                                continue;
+                            }
+                        };
+                        let _ = inbound.set_nodelay(true);
+                        let active_lock = Arc::clone(&active_lock);
+                        let failover_mutex = Arc::clone(&failover_mutex);
+                        let generation_counter = Arc::clone(&generation_counter);
+                        let cfg = read_live_cfg(&live_cfg_http);
+                        let metrics = Arc::clone(&metrics);
+                        let limiter = Arc::clone(&limiter);
+                        let shutdown_handle = shutdown_handle.clone();
+                        let mut conn_shutdown = shutdown_handle.clone();
+
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ip_guard = ip_guard;
+                            let auth_pair = cfg
+                                .http_proxy
+                                .username
+                                .as_deref()
+                                .zip(cfg.http_proxy.password.as_deref());
+                            let req_res = tokio::select! {
+                                _ = wait_shutdown(&mut conn_shutdown) => return,
+                                res = http_proxy::negotiate_http_proxy(&mut inbound, auth_pair) => res,
+                            };
+                            let req = match req_res {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    tracing::debug!(peer = %peer, error = %e, "HTTP proxy negotiation failed");
+                                    return;
+                                }
+                            };
+                            let (target_host, target_port) = match &req {
+                                HttpProxyRequest::Connect { target_host, target_port }
+                                | HttpProxyRequest::PlainHttp { target_host, target_port, .. } => {
+                                    (target_host.clone(), *target_port)
+                                }
+                            };
+
+                            let Some((mut mux_stream, _gen)) = open_mux_stream_with_failover(
+                                &active_lock,
+                                &failover_mutex,
+                                &generation_counter,
+                                &cfg,
+                                &psk,
+                                &metrics,
+                                &shutdown_handle,
+                                &target_host,
+                                target_port,
+                                ForwardStreamKind::Socks5,
+                            )
+                            .await
+                            else {
+                                let _ = http_proxy::send_http_proxy_error(&mut inbound, 502, "Bad Gateway").await;
+                                return;
+                            };
+
+                            let mut status_byte = [0u8; 1];
+                            let status_res = tokio::select! {
+                                _ = wait_shutdown(&mut conn_shutdown) => return,
+                                res = tokio::time::timeout(
+                                    SOCKS5_UPSTREAM_STATUS_TIMEOUT,
+                                    mux_stream.read_exact(&mut status_byte),
+                                ) => res,
+                            };
+                            let rep = match status_res {
+                                Ok(Ok(_)) => status_byte[0],
+                                _ => {
+                                    let _ = http_proxy::send_http_proxy_error(&mut inbound, 502, "Bad Gateway").await;
+                                    return;
+                                }
+                            };
+
+                            if rep != 0x00 {
+                                let (code, reason) = http_proxy::http_status_for_exit_reply(rep);
+                                let _ = http_proxy::send_http_proxy_error(&mut inbound, code, reason).await;
+                                return;
+                            }
+
+                            let _conn_guard = ActiveConnGuard::new(Arc::clone(&metrics));
+                            let mut counted_mux = CountingStream::new(mux_stream, Arc::clone(&metrics));
+
+                            match req {
+                                HttpProxyRequest::Connect { .. } => {
+                                    if http_proxy::send_http_connect_established(&mut inbound).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                HttpProxyRequest::PlainHttp { rewritten_head, trailing_bytes, .. } => {
+                                    if counted_mux.write_all(&rewritten_head).await.is_err() {
+                                        return;
+                                    }
+                                    if !trailing_bytes.is_empty()
+                                        && counted_mux.write_all(&trailing_bytes).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                    if counted_mux.flush().await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+
+                            let mut limited_inbound = RateLimitedStream::new(inbound, limiter);
+                            tokio::select! {
+                                _ = copy_bidirectional_with_sizes(
+                                    &mut limited_inbound,
+                                    &mut counted_mux,
+                                    COPY_BUF_SIZE,
+                                    COPY_BUF_SIZE,
+                                ) => {}
+                                _ = wait_shutdown(&mut conn_shutdown) => {}
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    let actual_http_proxy_port = bound_http_proxy
+        .map(|a| a.port())
+        .unwrap_or(cfg.http_proxy.listen_port);
+    metrics
+        .set_http_proxy_info(
+            cfg.http_proxy.enabled,
+            actual_http_proxy_port,
+            cfg.http_proxy.username.is_some(),
+        )
+        .await;
+
+    let forward_ctx = ForwardSpawnCtx {
+        active_lock: Arc::clone(&active_lock),
+        failover_mutex: Arc::clone(&failover_mutex),
+        generation_counter: Arc::clone(&generation_counter),
+        live_cfg: Arc::clone(&live_cfg),
+        psk,
+        metrics: Arc::clone(&metrics),
+        client_conn_sem: Arc::clone(&client_conn_sem),
+        limiter: Arc::clone(&limiter),
+        shutdown_rx: shutdown_rx.clone(),
+    };
+
+    // Bind local forward rules (TCP and/or UDP) via the reloadable registry
+    let mut bound_forwards = Vec::new();
+    let mut bound_udp_forwards = Vec::new();
+    let mut actual_forwards = Vec::with_capacity(cfg.forwards.len());
+    let mut initial_registry = HashMap::new();
+    for rule in &cfg.forwards {
+        let handle = spawn_forward_rule(&forward_ctx, rule).await?;
+        if let Some(addr) = handle.tcp_addr {
+            bound_forwards.push((rule.target_port, addr));
+        }
+        if let Some(addr) = handle.udp_addr {
+            bound_udp_forwards.push((rule.target_port, addr));
+        }
+        actual_forwards.push(handle.resolved.clone());
+        initial_registry.insert(ForwardKey::from_rule(rule), handle);
+    }
+    metrics.set_forwards(actual_forwards).await;
+
+    Ok(EntryHandle {
+        bound_forwards,
+        bound_udp_forwards,
+        bound_socks5,
+        bound_http_proxy,
+        bound_reverse_transports,
+        metrics_addr,
+        metrics,
+        control_tx,
+        limiter,
+        live_cfg,
+        forward_registry: Arc::new(Mutex::new(initial_registry)),
+        forward_ctx,
+        shutdown_tx,
+    })
+}
+
+async fn spawn_forward_rule(
+    ctx: &ForwardSpawnCtx,
+    rule: &ForwardRule,
+) -> Result<ForwardRuleHandle> {
+    let cfg_snap = read_live_cfg(&ctx.live_cfg);
+    let mut resolved_rule = rule.clone();
+    let listen_addr = parse_bind_socket_addr(cfg_snap.bind_ip.as_deref(), rule.listen_port)?;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut tcp_addr = None;
+    let mut udp_addr = None;
+
+    if matches!(rule.proto, ForwardProto::Tcp | ForwardProto::Both) {
+        let listener = TcpListener::bind(listen_addr).await?;
+        let bound_addr = listener.local_addr()?;
+        resolved_rule.listen_port = bound_addr.port();
+        tcp_addr = Some(bound_addr);
+
+        let rule = rule.clone();
+        let active_lock = Arc::clone(&ctx.active_lock);
+        let failover_mutex = Arc::clone(&ctx.failover_mutex);
+        let generation_counter = Arc::clone(&ctx.generation_counter);
+        let live_cfg = Arc::clone(&ctx.live_cfg);
+        let psk = ctx.psk;
+        let metrics = Arc::clone(&ctx.metrics);
+        let client_conn_sem = Arc::clone(&ctx.client_conn_sem);
+        let limiter = Arc::clone(&ctx.limiter);
+        let shutdown_handle = ctx.shutdown_rx.clone();
+        let mut rx = ctx.shutdown_rx.clone();
+        let mut rule_rx = stop_rx.clone();
+
+        tracing::info!(
+            listen = %bound_addr,
+            target_host = %rule.target_host,
+            target_port = rule.target_port,
+            proto = "tcp",
+            "entry forward listener ready"
+        );
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown(&mut rx) => break,
+                    _ = wait_shutdown(&mut rule_rx) => break,
+                    accept_res = listener.accept() => {
+                        let (inbound, peer) = match accept_res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::warn!(
+                                    listen = %bound_addr,
+                                    error = %e,
+                                    "entry TCP forward accept error; retrying"
+                                );
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                    _ = wait_shutdown(&mut rx) => break,
+                                    _ = wait_shutdown(&mut rule_rx) => break,
+                                }
+                                continue;
+                            }
+                        };
+                        let Ok(permit) = Arc::clone(&client_conn_sem).try_acquire_owned() else {
+                            tracing::warn!(
+                                peer = %peer,
+                                listen = %bound_addr,
+                                "entry TCP forward connection limit reached; dropping"
+                            );
+                            continue;
+                        };
+                        let ip_guard = match limiter.try_acquire_conn(peer.ip()) {
+                            Ok(g) => g,
+                            Err(rej) => {
+                                tracing::warn!(
+                                    peer = %peer,
+                                    listen = %bound_addr,
+                                    reason = %rej,
+                                    "entry TCP forward rejected by [limits]"
+                                );
+                                continue;
+                            }
+                        };
+                        let _ = inbound.set_nodelay(true);
+                        let active_lock = Arc::clone(&active_lock);
+                        let failover_mutex = Arc::clone(&failover_mutex);
+                        let generation_counter = Arc::clone(&generation_counter);
+                        let cfg = read_live_cfg(&live_cfg);
+                        let metrics = Arc::clone(&metrics);
+                        let limiter = Arc::clone(&limiter);
+                        let target_host = rule.target_host.clone();
+                        let target_port = rule.target_port;
+                        let shutdown_handle = shutdown_handle.clone();
+                        let mut conn_shutdown = shutdown_handle.clone();
+
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ip_guard = ip_guard;
+                            let Some((mux_stream, _gen)) = open_mux_stream_with_failover(
+                                &active_lock,
+                                &failover_mutex,
+                                &generation_counter,
+                                &cfg,
+                                &psk,
+                                &metrics,
+                                &shutdown_handle,
+                                &target_host,
+                                target_port,
+                                ForwardStreamKind::Tcp,
+                            )
+                            .await
+                            else {
+                                tracing::debug!(peer = %peer, "no healthy mux stream for entry forward");
+                                return;
+                            };
+
+                            let _conn_guard = ActiveConnGuard::new(Arc::clone(&metrics));
+                            let mut limited_inbound = RateLimitedStream::new(inbound, limiter);
+                            let mut counted_mux = CountingStream::new(mux_stream, Arc::clone(&metrics));
+                            tokio::select! {
+                                _ = copy_bidirectional_with_sizes(
+                                    &mut limited_inbound,
+                                    &mut counted_mux,
+                                    COPY_BUF_SIZE,
+                                    COPY_BUF_SIZE,
+                                ) => {}
+                                _ = wait_shutdown(&mut conn_shutdown) => {}
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    if matches!(rule.proto, ForwardProto::Udp | ForwardProto::Both) {
+        let udp_socket = Arc::new(UdpSocket::bind(listen_addr).await?);
+        let bound_udp_addr = udp_socket.local_addr()?;
+        if resolved_rule.listen_port == 0 {
+            resolved_rule.listen_port = bound_udp_addr.port();
+        }
+        udp_addr = Some(bound_udp_addr);
+
+        let rule = rule.clone();
+        let active_lock = Arc::clone(&ctx.active_lock);
+        let failover_mutex = Arc::clone(&ctx.failover_mutex);
+        let generation_counter = Arc::clone(&ctx.generation_counter);
+        let live_cfg = Arc::clone(&ctx.live_cfg);
+        let psk = ctx.psk;
+        let metrics = Arc::clone(&ctx.metrics);
+        let shutdown_handle = ctx.shutdown_rx.clone();
+        let mut rx = ctx.shutdown_rx.clone();
+        let mut rule_rx = stop_rx;
+
+        tracing::info!(
+            listen = %bound_udp_addr,
+            target_host = %rule.target_host,
+            target_port = rule.target_port,
+            proto = "udp",
+            "entry udp forward listener ready"
+        );
+
+        tokio::spawn(async move {
+            let peers: Arc<std::sync::Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let mut buf = vec![0u8; MAX_UDP_PAYLOAD];
+
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown(&mut rx) => break,
+                    _ = wait_shutdown(&mut rule_rx) => break,
+                    recv_res = udp_socket.recv_from(&mut buf) => {
+                        let (n, peer) = match recv_res {
+                            Ok(res) => res,
+                            Err(e) => {
+                                tracing::debug!(error = %e, "entry udp recv_from error");
+                                if e.kind() == std::io::ErrorKind::ConnectionReset
+                                    || e.kind() == std::io::ErrorKind::Interrupted
+                                    || e.kind() == std::io::ErrorKind::WouldBlock
+                                {
+                                    continue;
+                                }
+                                break;
+                            }
+                        };
+
+                        let mut datagram = buf[..n].to_vec();
+                        let existing_tx = {
+                            let guard = peers
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.get(&peer).cloned()
+                        };
+
+                        if let Some(tx) = existing_tx {
+                            match tx.try_send(datagram) {
+                                Ok(()) => continue,
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    continue;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(recovered)) => {
+                                    datagram = recovered;
+                                }
+                            }
+                        }
+
+                        let (tx, mut peer_rx) = {
+                            let mut guard = peers
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard.len() >= MAX_UDP_PEERS && !guard.contains_key(&peer) {
+                                guard.retain(|_, sender| !sender.is_closed());
+                                if guard.len() >= MAX_UDP_PEERS {
+                                    tracing::warn!(limit = MAX_UDP_PEERS, "UDP NAT table full; dropping new peer");
+                                    continue;
+                                }
+                            }
+                            let (tx, peer_rx) = mpsc::channel::<Vec<u8>>(64);
+                            let _ = tx.try_send(datagram);
+                            guard.insert(peer, tx.clone());
+                            (tx, peer_rx)
+                        };
+
+                        let peers = Arc::clone(&peers);
+                        let udp_socket = Arc::clone(&udp_socket);
+                        let active_lock = Arc::clone(&active_lock);
+                        let failover_mutex = Arc::clone(&failover_mutex);
+                        let generation_counter = Arc::clone(&generation_counter);
+                        let cfg = read_live_cfg(&live_cfg);
+                        let metrics = Arc::clone(&metrics);
+                        let target_host = rule.target_host.clone();
+                        let target_port = rule.target_port;
+                        let shutdown_handle = shutdown_handle.clone();
+                        let mut peer_shutdown = shutdown_handle.clone();
+
+                        tokio::spawn(async move {
+                            let _peer_guard = UdpPeerGuard {
+                                peers,
+                                peer,
+                                tx,
+                            };
+
+                            let Some((mux_stream, _session_gen)) = open_mux_stream_with_failover(
+                                &active_lock,
+                                &failover_mutex,
+                                &generation_counter,
+                                &cfg,
+                                &psk,
+                                &metrics,
+                                &shutdown_handle,
+                                &target_host,
+                                target_port,
+                                ForwardStreamKind::Udp,
+                            )
+                            .await
+                            else {
+                                tracing::debug!(peer = %peer, "no healthy mux stream for entry udp forward");
+                                return;
+                            };
+
+                            let _conn_guard = ActiveConnGuard::new(Arc::clone(&metrics));
+
+                            let (mut mux_r, mut mux_w) = tokio::io::split(mux_stream);
+                            let start = tokio::time::Instant::now();
+                            let last_activity_ms = Arc::new(AtomicU64::new(0));
+                            let last_c2s = Arc::clone(&last_activity_ms);
+                            let last_s2c = Arc::clone(&last_activity_ms);
+                            let metrics_tx = Arc::clone(&metrics);
+                            let metrics_rx = Arc::clone(&metrics);
+                            let sock_rx = Arc::clone(&udp_socket);
+
+                            let c2s = async move {
+                                while let Some(pkt) = peer_rx.recv().await {
+                                    last_c2s.store(
+                                        start.elapsed().as_millis() as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                    let len = pkt.len() as u64;
+                                    if write_udp_frame(&mut mux_w, &pkt).await.is_err() {
+                                        break;
+                                    }
+                                    metrics_tx.bytes_tx.fetch_add(len, Ordering::Relaxed);
+                                }
+                            };
+
+                            let s2c = async move {
+                                let mut frame_buf = Vec::with_capacity(2048);
+                                while let Ok(n) = read_udp_frame(&mut mux_r, &mut frame_buf).await {
+                                    last_s2c.store(
+                                        start.elapsed().as_millis() as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                    if sock_rx.send_to(&frame_buf[..n], peer).await.is_err() {
+                                        break;
+                                    }
+                                    metrics_rx.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
+                                }
+                            };
+
+                            let idle_fut = async move {
+                                const IDLE_MS: u64 = 60_000;
+                                loop {
+                                    let last = last_activity_ms.load(Ordering::Relaxed);
+                                    let elapsed = start.elapsed().as_millis() as u64;
+                                    let since = elapsed.saturating_sub(last);
+                                    if since >= IDLE_MS {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(IDLE_MS - since)).await;
+                                }
+                            };
+
+                            tokio::select! {
+                                _ = c2s => {}
+                                _ = s2c => {}
+                                _ = idle_fut => {}
+                                _ = wait_shutdown(&mut peer_shutdown) => {}
+                            }
+                        });
+                    }
+                }
+            }
+
+            peers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        });
+    }
+
+    Ok(ForwardRuleHandle {
+        stop_tx,
+        resolved: resolved_rule,
+        tcp_addr,
+        udp_addr,
+    })
+}

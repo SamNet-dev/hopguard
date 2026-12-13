@@ -24,19 +24,20 @@ A fast, zero-fluff guide to deploying **HopGuard** in **3 minutes** across restr
 
 ---
 
-## 1. 3-Minute Step-by-Step Setup (Exit + Entry)
+## 1. 3-Minute Step-by-Step Setup (Dual-Server or Single-Server)
 
-HopGuard connects two Linux servers:
-- **Exit (External Server):** Outside the firewall, running next to your proxy/VPN target (`Xray`, `AmneziaWG`, `Hysteria 2`, `MTProxyMax`, etc.).
-- **Entry (Internal Server):** Inside the restrictive network (user-facing relay). Your client apps connect **here**.
+HopGuard works in **two deployment topologies**:
+- **Dual-Server (`Exit + Entry`):** Connects your **Exit (External VPS)** to your **Entry (Internal VPS)** inside the restrictive network. Client apps connect to Entry.
+- **Single-Server Client Mode (`hopguard client`):** Only have **1 foreign Exit VPS**? Run Exit on that VPS and run `hopguard client` straight on your **Windows PC, Linux machine, or LAN/OpenWrt router** (see [Section 9](#9-single-server-client-mode-hopguard-client--1-foreign-vps)).
 
 ```text
-Client App  --->  Entry (Internal)  ==[ Pooled 4-Transport + Port-Hop Mux ]==>  Exit (External)  --->  Target Service
+Dual-Server  : Client App  --->  Entry VPS        ==[ Pooled 4-Transport + Port-Hop ]==>  Exit VPS  --->  Target
+Single-Server: Client App  --->  Local PC/Router  ==[ Pooled 4-Transport + Port-Hop ]==>  Exit VPS  --->  Internet
 ```
 
 ### Option A: 1-Line Interactive Installer & Setup Wizard (Fastest)
 
-Run on **Exit (External Server)** first, then on **Entry (Internal Server)**:
+Run on **Exit (External Server)** first, then on **Entry (Internal Server)** (or choose **`[3] Client`** directly inside `hopguard setup` for Single-Server Client Mode):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SamNet-dev/hopguard/main/scripts/install.sh | sudo bash
@@ -47,14 +48,14 @@ sudo hopguard setup
 1. On **Exit**, choose `[1] Exit (External Server)`:
    - Pick **Direct** (`Entry -> Exit`, recommended) or **Reverse-Dial** (`Exit -> Entry`, for NAT/strict firewalls).
    - Pick what HopGuard should carry: **[1] Built-in Authenticated SOCKS5** (zero extra proxy needed — auto-generates a strong 16-char password), **[2] Transparent Relay Preset** (`Xray`/`3x-ui`, `AmneziaWG`/`WireGuard`, `Hysteria 2`, `MTProxyMax`, or custom), or **[3] Both**.
-   - Optionally enter **Backup Exit IP(s)** for multi-Exit failover, enable **Deterministic Port-Hopping (`20000-20999/tcp`)**, set **Pool size (`1–16`)**, and configure Telegram alerts.
+   - Optionally enter **Backup Exit IP(s)** for multi-Exit failover, enable **Deterministic Port-Hopping (`20000-20999/tcp`)**, **customize the 4 tunnel transport ports (`8443/2053/8080/9443`)** if any port is already in use, set **Pool size (`1–16`)**, and configure Telegram alerts.
    - The wizard runs preflight config validation and live local port-conflict checks, backs up any existing config, and prints your exact one-line Entry command + `hg1://` pairing token.
 
 ![Step 1 — HopGuard Interactive Setup Wizard](screenshots/01-setup-wizard.png)
 
-2. On **Entry**, choose `[2] Entry (Internal Server)`:
-   - Paste the `hg1://...` pairing token from Exit.
-   - The installer opens UFW ports (including SOCKS5, forwards, and Reverse transports if enabled), applies container-safe BBR tuning, installs hardened `hopguard.service` + journald (`200M`/`7d`) & `logrotate` retention policies, and verifies `hopguard.service` is active.
+2. On **Entry** (or local **Client**):
+   - Choose `[2] Entry` (for a 2nd relay server) or `[3] Client` (for Single-Server Mode on your PC/router) and paste the `hg1://...` pairing token from Exit.
+   - On Linux servers, the installer opens UFW ports (including custom transport ports, SOCKS5, forwards, and Reverse transports if enabled), applies container-safe BBR tuning, installs hardened `hopguard.service` + journald (`200M`/`7d`) & `logrotate` retention policies, and verifies `hopguard.service` is active.
 
 ### Option B: Manual CLI Setup
 
@@ -70,6 +71,15 @@ hopguard tune --apply
 hopguard service --config /etc/hopguard/config.toml --apply
 ```
 Copy the printed `hg1://...` token. (To reprint it later: `hopguard token --config /etc/hopguard/config.toml`.)
+
+> **Customizing Tunnel Transport Ports (`8443` / `2053` / `8080` / `9443` already in use?):**
+> Pass `--tls-port`, `--wss-port`, `--ws-port`, and/or `--tcp-port` on `hopguard init exit` (or answer `y` to the transport port prompt inside `hopguard setup`). Custom ports are embedded inside the `hg1://` pairing token automatically — both **Entry** and **`hopguard client`** sync them with zero extra flags:
+> ```bash
+> hopguard init exit \
+>   --host YOUR_EXIT_PUBLIC_IP \
+>   --tls-port 18443 --wss-port 12053 --ws-port 18080 --tcp-port 19443 \
+>   --socks5-port 1080 --output /etc/hopguard/config.toml
+> ```
 
 **Step 2 — On Entry (Internal Server):**
 ```bash
@@ -94,7 +104,7 @@ HopGuard forwards TCP streams and UDP datagrams transparently without terminatin
 
 ### Xray / 3x-ui (VLESS + REALITY / XHTTP)
 
-> **Avoid port `8443` conflicts:** HopGuard's `tcp-tls` transport listens on `0.0.0.0:8443` on Exit. Bind `Xray` / `3x-ui` to `127.0.0.1:10443` instead of `8443`.
+> **Avoid port `8443` conflicts:** By default, HopGuard's `tcp-tls` transport listens on `0.0.0.0:8443` on Exit. Bind `Xray` / `3x-ui` to `127.0.0.1:10443` instead — **or** move HopGuard onto custom transport ports with `--tls-port 18443` (or inside `hopguard setup`).
 
 1. **Exit (`3x-ui` / `Xray` inbound):**
    - Protocol: `VLESS`, Listen: `127.0.0.1`, Port: `10443`
@@ -464,7 +474,7 @@ max_daily_gb = 100         # Total UTC daily GiB cap on Entry (0 = unlimited)
 
 ## 9. Single-Server Client Mode (`hopguard client` — 1 Foreign VPS)
 
-Do you only have **one foreign Exit VPS** and no domestic relay server? **Single-Server Client Mode** runs HopGuard directly on your Windows PC, macOS, Linux desktop, or LAN/OpenWrt router and dials your single Exit VPS over all 4 self-healing transports (plus Cloudflare CDN `--ws-host` and `--port-hop` if enabled):
+Do you only have **one foreign Exit VPS** and no domestic relay server? **Single-Server Client Mode** runs HopGuard directly on your **Windows PC, Linux desktop, or LAN/OpenWrt router** (download prebuilt Windows `.exe` / Linux binaries from [Releases](https://github.com/SamNet-dev/hopguard/releases/tag/v1)) and dials your single Exit VPS over all 4 self-healing transports (including any custom `--tls-port`/`--wss-port`/`--ws-port`/`--tcp-port`, Cloudflare CDN `--ws-host`, and `--port-hop`):
 
 1. **On your single foreign Exit VPS**, initialize Exit with built-in proxies enabled:
    ```bash
@@ -476,12 +486,15 @@ Do you only have **one foreign Exit VPS** and no domestic relay server? **Single
    Copy the printed `hg1://...` pairing token (or re-print later via `hopguard token`).
 2. **On your PC / Laptop / Router**, run `hopguard client`:
    ```bash
-   # Default: binds local-only 127.0.0.1:1080 (SOCKS5) and 127.0.0.1:8080 (HTTP/HTTPS CONNECT)
+   # Linux — binds local 127.0.0.1:1080 (SOCKS5) and 127.0.0.1:8080 (HTTP/HTTPS CONNECT)
    hopguard client "hg1://PASTE_TOKEN_HERE"
 
-   # Share with phones/devices on your home Wi-Fi or save config for systemd / auto-start:
+   # Windows (PowerShell / CMD) — download hopguard-x86_64-pc-windows-msvc.exe from Releases
+   .\hopguard-x86_64-pc-windows-msvc.exe client "hg1://PASTE_TOKEN_HERE"
+
+   # Share with phones/devices on your home Wi-Fi or save config for auto-start:
    hopguard client "hg1://PASTE_TOKEN_HERE" --bind 0.0.0.0 --save client.toml
    hopguard client --config client.toml
    ```
    *(You can also choose `[3] Client (Single-Server Mode)` directly inside `hopguard setup`.)*
-3. Point your browser, system proxy, or client app at **`127.0.0.1:1080` (SOCKS5)** or **`127.0.0.1:8080` (HTTP)** using username `sam` and your chosen password. Every packet between your computer and the Exit VPS travels inside HopGuard's encrypted TLS 1.3 / WSS / port-hopping tunnel.
+3. Point your browser, Windows/Linux system proxy, or app at **`127.0.0.1:1080` (SOCKS5)** or **`127.0.0.1:8080` (HTTP)** using username `sam` and your chosen password. Every packet between your computer and the Exit VPS travels inside HopGuard's encrypted TLS 1.3 / WSS / port-hopping tunnel.

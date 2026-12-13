@@ -94,10 +94,10 @@ struct SetupArgs {
 enum InitRole {
     /// Initialize an Exit (egress VPS) node and output an hg1:// pairing token
     #[command(visible_alias = "external")]
-    Exit(InitExitArgs),
+    Exit(Box<InitExitArgs>),
     /// Initialize an Entry relay node from an hg1:// pairing token
     #[command(visible_alias = "internal")]
-    Entry(InitEntryArgs),
+    Entry(Box<InitEntryArgs>),
 }
 
 #[derive(Args)]
@@ -144,6 +144,18 @@ struct InitExitArgs {
     /// Custom HTTP Host header for ws-mux/wss (Cloudflare CDN / domain fronting)
     #[arg(long)]
     ws_host: Option<String>,
+    /// Override tcp-tls tunnel transport listen port (default 8443)
+    #[arg(long)]
+    tls_port: Option<u16>,
+    /// Override wss tunnel transport listen port (default 2053)
+    #[arg(long)]
+    wss_port: Option<u16>,
+    /// Override ws-mux tunnel transport listen port (default 8080)
+    #[arg(long)]
+    ws_port: Option<u16>,
+    /// Override tcp-mux tunnel transport listen port (default 9443)
+    #[arg(long)]
+    tcp_port: Option<u16>,
     /// Max concurrent client connections per IP (0 = unlimited)
     #[arg(long, default_value_t = 0)]
     max_conns_per_ip: usize,
@@ -711,7 +723,23 @@ async fn main() -> Result<()> {
         }
         Commands::Init { role } => match role {
             InitRole::Exit(args) => {
+                let args = *args;
                 let mut transports = default_transports();
+                for (kind, override_port, flag_name) in [
+                    (TransportKind::TcpTls, args.tls_port, "--tls-port"),
+                    (TransportKind::Wss, args.wss_port, "--wss-port"),
+                    (TransportKind::WsMux, args.ws_port, "--ws-port"),
+                    (TransportKind::TcpMux, args.tcp_port, "--tcp-port"),
+                ] {
+                    if let Some(port) = override_port {
+                        if port == 0 {
+                            return Err(anyhow!("{flag_name} must be between 1 and 65535"));
+                        }
+                        if let Some(ep) = transports.iter_mut().find(|e| e.kind == kind) {
+                            ep.port = port;
+                        }
+                    }
+                }
                 if let Some(sni) = args.sni {
                     for ep in &mut transports {
                         if ep.sni.is_some() {
@@ -845,6 +873,7 @@ async fn main() -> Result<()> {
                 println!("  hopguard init entry --token \"{token}\"");
             }
             InitRole::Entry(args) => {
+                let args = *args;
                 let parsed = PairingToken::decode(&args.token)?;
                 let mut cfg = parsed.into_entry_config();
                 for backup in args.backup_exits {
@@ -1509,6 +1538,20 @@ impl Prompter {
         }
     }
 
+    fn ask_transport_ports(&mut self, transports: &mut [TransportEndpoint]) -> Result<()> {
+        println!("  Configure tunnel transport ports (press Enter to keep each default):");
+        for ep in transports.iter_mut() {
+            let label = match ep.kind {
+                TransportKind::TcpTls => "    tcp-tls port",
+                TransportKind::Wss => "    wss port (Cloudflare CDN compatible)",
+                TransportKind::WsMux => "    ws-mux port",
+                TransportKind::TcpMux => "    tcp-mux port",
+            };
+            ep.port = self.ask_port(label, ep.port)?;
+        }
+        Ok(())
+    }
+
     fn ask_pool_size(&mut self, default_size: usize) -> Result<usize> {
         loop {
             let raw = self.read_line(&format!(
@@ -1846,6 +1889,14 @@ async fn run_setup_wizard(args: SetupArgs) -> Result<()> {
                 PortHopConfig::default()
             };
 
+            let mut transports = default_transports();
+            if p.ask_yes_no(
+                "  Customize tunnel transport ports (default 8443/2053/8080/9443 — useful if 8443/8080 is already in use)?",
+                false,
+            )? {
+                p.ask_transport_ports(&mut transports)?;
+            }
+
             let pool_size = p.ask_pool_size(2)?;
             let alerts = p.ask_telegram()?;
 
@@ -1857,7 +1908,7 @@ async fn run_setup_wizard(args: SetupArgs) -> Result<()> {
                 backup_exits,
                 entry_host,
                 bind_ip: None,
-                transports: default_transports(),
+                transports,
                 forwards,
                 socks5,
                 http_proxy: HttpProxyConfig::default(),
@@ -1994,8 +2045,9 @@ async fn run_setup_wizard(args: SetupArgs) -> Result<()> {
                     cfg.metrics_addr
                 );
                 println!("    [4] Change Exit / Entry host");
-                println!("    [5] Cancel setup");
-                let fix = p.read_line("  Adjustment [1-5]: ")?;
+                println!("    [5] Change tunnel transport ports");
+                println!("    [6] Cancel setup");
+                let fix = p.read_line("  Adjustment [1-6]: ")?;
                 match fix.as_str() {
                     "1" => {
                         let port =
@@ -2019,8 +2071,11 @@ async fn run_setup_wizard(args: SetupArgs) -> Result<()> {
                             cfg.entry_host = Some(p.ask_host("  Entry Public IP or domain: ")?);
                         }
                     },
-                    "5" => return Err(anyhow!("setup cancelled by user")),
-                    _ => println!("  Please choose 1-5."),
+                    "5" => {
+                        p.ask_transport_ports(&mut cfg.transports)?;
+                    }
+                    "6" => return Err(anyhow!("setup cancelled by user")),
+                    _ => println!("  Please choose 1-6."),
                 }
             }
         }

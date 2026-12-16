@@ -230,10 +230,20 @@ pub struct MuxClient {
     active_streams: Arc<AtomicUsize>,
 }
 
+static SPLIT_SEND_SIZE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_split_send_size(bytes: Option<usize>) {
+    SPLIT_SEND_SIZE_BYTES.store(bytes.unwrap_or(0), Ordering::Relaxed);
+}
+
 fn build_yamux_config() -> yamux::Config {
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(YAMUX_MAX_NUM_STREAMS);
     cfg.set_max_connection_receive_window(Some(YAMUX_MAX_CONN_RECV_WINDOW));
+    let split = SPLIT_SEND_SIZE_BYTES.load(Ordering::Relaxed);
+    if split != 0 {
+        cfg.set_split_send_size(split);
+    }
     cfg
 }
 

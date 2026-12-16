@@ -254,6 +254,7 @@ impl EntryHandle {
         if !new_cfg.role.is_entry() {
             return Err(anyhow!("cannot reload entry with non-entry config"));
         }
+        crate::mux::set_split_send_size(new_cfg.pool.split_send_size_bytes());
 
         // Update live_cfg first so failover/probe immediately sees new backup_exits.
         {
@@ -1223,6 +1224,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
     if !cfg.role.is_entry() {
         return Err(anyhow!("start_entry called with non-entry config"));
     }
+    crate::mux::set_split_send_size(cfg.pool.split_send_size_bytes());
 
     let psk = cfg.psk_bytes()?;
     let cfg = Arc::new(cfg);

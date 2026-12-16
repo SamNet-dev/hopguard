@@ -74,6 +74,7 @@ fn base_cfg(
         pool: PoolConfig {
             size: 4,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),

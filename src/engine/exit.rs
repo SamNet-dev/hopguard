@@ -161,6 +161,7 @@ impl ExitHandle {
         if !new_cfg.role.is_exit() {
             return Err(anyhow!("cannot reload exit with non-exit config"));
         }
+        crate::mux::set_split_send_size(new_cfg.pool.split_send_size_bytes());
         let count = new_cfg.forwards.len();
         {
             let mut guard = self
@@ -725,6 +726,7 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
     if !cfg.role.is_exit() {
         return Err(anyhow!("start_exit called with non-exit config"));
     }
+    crate::mux::set_split_send_size(cfg.pool.split_send_size_bytes());
 
     let psk = cfg.psk_bytes()?;
     let metrics = SharedMetrics::new("exit");

@@ -342,6 +342,8 @@ pub struct PoolConfig {
     pub size: usize,
     #[serde(default = "default_max_session_age")]
     pub max_session_age_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_send_size_kib: Option<usize>,
 }
 
 fn default_pool_size() -> usize {
@@ -357,7 +359,14 @@ impl Default for PoolConfig {
         Self {
             size: default_pool_size(),
             max_session_age_secs: default_max_session_age(),
+            split_send_size_kib: None,
         }
+    }
+}
+
+impl PoolConfig {
+    pub fn split_send_size_bytes(&self) -> Option<usize> {
+        self.split_send_size_kib.map(|kib| kib * 1024)
     }
 }
 
@@ -630,6 +639,13 @@ impl Config {
         }
         if !(1..=16).contains(&self.pool.size) {
             return Err(anyhow!("pool.size must be between 1 and 16"));
+        }
+        if let Some(kib) = self.pool.split_send_size_kib {
+            if !(1..=256).contains(&kib) {
+                return Err(anyhow!(
+                    "pool.split_send_size_kib must be between 1 and 256"
+                ));
+            }
         }
 
         validate_port_hop_bounds(&self.port_hop)?;
@@ -1362,6 +1378,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mux_split_send_size_validation() {
+        let mut cfg = base_valid_entry_config();
+        cfg.pool.split_send_size_kib = Some(64);
+        assert!(cfg.validate().is_ok());
+        cfg.pool.split_send_size_kib = None;
+        assert!(cfg.validate().is_ok());
+        for bad in [0, 257] {
+            cfg.pool.split_send_size_kib = Some(bad);
+            assert!(cfg.validate().is_err());
+        }
+    }
+
+    #[test]
     fn pairing_token_roundtrip() {
         let token = PairingToken {
             exit_host: "203.0.113.10".to_string(),
@@ -1398,6 +1427,7 @@ mod tests {
             pool: Some(PoolConfig {
                 size: 4,
                 max_session_age_secs: 300,
+                split_send_size_kib: Some(64),
             }),
             port_hop: Some(PortHopConfig {
                 enabled: true,
@@ -1416,6 +1446,7 @@ mod tests {
         assert!(entry_cfg.validate().is_ok());
         assert_eq!(entry_cfg.role, Role::Entry);
         assert_eq!(entry_cfg.pool.size, 4);
+        assert_eq!(entry_cfg.pool.split_send_size_kib, Some(64));
         assert!(entry_cfg.port_hop.enabled);
     }
 

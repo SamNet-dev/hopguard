@@ -213,6 +213,7 @@ async fn test_concurrent_32_stream_tcp_flood() {
         pool: PoolConfig {
             size: 3,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -242,6 +243,7 @@ async fn test_concurrent_32_stream_tcp_flood() {
         pool: PoolConfig {
             size: 3,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -397,6 +399,7 @@ async fn test_concurrent_10_peer_udp_nat_flood() {
         pool: PoolConfig {
             size: 2,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -426,6 +429,7 @@ async fn test_concurrent_10_peer_udp_nat_flood() {
         pool: PoolConfig {
             size: 2,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -493,6 +497,7 @@ async fn test_deterministic_port_hopping_e2e() {
         pool: PoolConfig {
             size: 2,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: hop_cfg.clone(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -523,6 +528,7 @@ async fn test_deterministic_port_hopping_e2e() {
         pool: PoolConfig {
             size: 2,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: hop_cfg,
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -580,6 +586,7 @@ async fn test_pool_rotation_api_e2e() {
         pool: PoolConfig {
             size: 3,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -609,6 +616,7 @@ async fn test_pool_rotation_api_e2e() {
         pool: PoolConfig {
             size: 3,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -893,6 +901,7 @@ async fn test_web_dashboard_control_api_csrf_and_allowlist() {
         pool: PoolConfig {
             size: 2,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -944,6 +953,7 @@ async fn test_web_dashboard_control_api_csrf_and_allowlist() {
         pool: PoolConfig {
             size: 2,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -1213,6 +1223,7 @@ async fn test_reverse_dial_mode_e2e() {
         pool: PoolConfig {
             size: 2,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),
@@ -1243,6 +1254,7 @@ async fn test_reverse_dial_mode_e2e() {
         pool: PoolConfig {
             size: 2,
             max_session_age_secs: 300,
+            split_send_size_kib: None,
         },
         port_hop: PortHopConfig::default(),
         metrics_addr: "127.0.0.1:0".to_string(),

@@ -168,6 +168,9 @@ struct InitExitArgs {
     /// Parallel mux sessions per active transport
     #[arg(long, default_value_t = 2)]
     pool_size: usize,
+    /// Yamux frame split size in KiB (1-256)
+    #[arg(long)]
+    split_send_kib: Option<usize>,
     /// Enable deterministic HMAC-SHA256 port-hopping
     #[arg(long)]
     port_hop: bool,
@@ -208,6 +211,9 @@ struct InitEntryArgs {
     /// Override parallel mux sessions per active transport
     #[arg(long)]
     pool_size: Option<usize>,
+    /// Override yamux frame split size in KiB (1-256)
+    #[arg(long)]
+    split_send_kib: Option<usize>,
     /// Override max concurrent connections per client IP (0 = unlimited)
     #[arg(long)]
     max_conns_per_ip: Option<usize>,
@@ -385,22 +391,24 @@ fn init_logging(cli: &Cli) -> Result<()> {
 }
 
 fn load_probe_config(args: ProbeArgs) -> Result<(Config, Option<PathBuf>)> {
-    match (args.token, args.config) {
+    let (cfg, path) = match (args.token, args.config) {
         (Some(tok), _) => {
             let cfg = PairingToken::decode(&tok)?.into_entry_config();
             cfg.validate()?;
-            Ok((cfg, None))
+            (cfg, None)
         }
         (None, Some(path)) => {
             let cfg = Config::load(&path)?;
-            Ok((cfg, Some(path)))
+            (cfg, Some(path))
         }
         (None, None) => {
             let path = default_run_config_path();
             let cfg = Config::load(&path)?;
-            Ok((cfg, Some(path)))
+            (cfg, Some(path))
         }
-    }
+    };
+    hopguard::mux::set_split_send_size(cfg.pool.split_send_size_bytes());
+    Ok((cfg, path))
 }
 
 fn build_probe_endpoints(
@@ -844,6 +852,7 @@ async fn main() -> Result<()> {
                     probe: ProbeConfig::default(),
                     pool: PoolConfig {
                         size: args.pool_size,
+                        split_send_size_kib: args.split_send_kib,
                         ..PoolConfig::default()
                     },
                     port_hop: PortHopConfig {
@@ -884,6 +893,9 @@ async fn main() -> Result<()> {
                 }
                 if let Some(pool_size) = args.pool_size {
                     cfg.pool.size = pool_size;
+                }
+                if let Some(kib) = args.split_send_kib {
+                    cfg.pool.split_send_size_kib = Some(kib);
                 }
                 if let Some(v) = args.max_conns_per_ip {
                     cfg.limits.max_conns_per_ip = v;

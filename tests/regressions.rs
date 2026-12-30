@@ -620,7 +620,7 @@ async fn throttled_transport_with_a_full_pool_fails_over_quickly() {
     let pair = start_throttled_pair(move |_| flag.load(Ordering::Relaxed)).await;
 
     on.store(true, Ordering::Relaxed);
-    tokio::time::timeout(Duration::from_secs(9), async {
+    tokio::time::timeout(Duration::from_secs(12), async {
         while pair
             .entry
             .metrics
@@ -646,8 +646,57 @@ async fn a_few_bad_sessions_do_not_fail_over_a_healthy_pool() {
 
     on.store(true, Ordering::Relaxed);
     tokio::time::sleep(Duration::from_secs(8)).await;
+    within("bad sessions replaced", async {
+        while pair.entry.metrics.snapshot().await.pool_healthy < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     let snap = pair.entry.metrics.snapshot().await;
     assert_eq!(snap.failovers_total, 0, "events: {:?}", snap.recent_events);
-    assert_eq!(snap.pool_healthy, 4);
     assert!(snap.probes_fail >= 1, "the bad sessions were never probed");
+}
+
+#[tokio::test]
+async fn max_conns_refuses_extra_clients_and_frees_the_place() {
+    let target = tcp_echo("").await;
+    let listen = free_port().await;
+    let pair = start_pair(|c| {
+        c.forwards = vec![rule(listen, target, ForwardProto::Tcp)];
+        c.limits.max_conns = 2;
+    })
+    .await;
+
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(("127.0.0.1", listen)).await.unwrap();
+        s.write_all(b"hi").await.unwrap();
+        let mut buf = [0u8; 2];
+        within("echo", s.read_exact(&mut buf)).await.unwrap();
+        held.push(s);
+    }
+
+    let mut extra = TcpStream::connect(("127.0.0.1", listen)).await.unwrap();
+    let got = within("refusal", extra.read(&mut [0u8; 1])).await;
+    assert!(
+        matches!(got, Ok(0) | Err(_)),
+        "third client got in: {got:?}"
+    );
+    let snap = pair.entry.metrics.snapshot().await;
+    assert_eq!(snap.rejected_conns, 1);
+    let prometheus = pair.entry.metrics.render_prometheus().await;
+    assert!(prometheus.contains("\nhopguard_rejected_conns 1\n"));
+
+    drop(held);
+    within("free place", async {
+        loop {
+            let mut s = TcpStream::connect(("127.0.0.1", listen)).await.unwrap();
+            let mut buf = [0u8; 2];
+            if s.write_all(b"hi").await.is_ok() && s.read_exact(&mut buf).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
 }

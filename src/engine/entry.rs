@@ -6,7 +6,10 @@ use crate::config::{
 use crate::http_proxy::{self, HttpProxyRequest};
 use crate::limits::{DatagramThrottle, RateLimitedStream, TrafficLimiter};
 use crate::metrics::{spawn_metrics_server, ControlCommand, SharedMetrics};
-use crate::mux::{read_udp_frame, write_udp_frame, MuxClient, MuxStream, MAX_UDP_PAYLOAD};
+use crate::mux::{
+    read_udp_frame, write_udp_frame, MuxClient, MuxStream, SessionFull, MAX_UDP_PAYLOAD,
+    SOFT_MAX_STREAMS,
+};
 use crate::ops;
 use crate::probe::{self, probe_endpoint, probe_existing_mux, ProbeResult};
 use crate::socks5;
@@ -31,6 +34,10 @@ const COPY_BUF_SIZE: usize = 64 * 1024;
 const PRE_AUTH_CONCURRENCY_LIMIT: usize = 256;
 /// Sessions probed at once to confirm that a transport is failing before leaving it.
 const FAILOVER_CONFIRM_PROBES: usize = 3;
+/// Sessions a full pool may add on top of `pool.size` while the load lasts.
+const MAX_EXTRA_SESSIONS: usize = 64;
+/// Times one connection may look for a free stream in a full, growing pool.
+const MAX_OPEN_ATTEMPTS: usize = 4;
 const FAILOVER_ALL_FAILED_COOLDOWN: Duration = Duration::from_secs(2);
 /// Must outlast Exit's worst case (6s DNS lookup + 10s connect) so clients get the real reason.
 const SOCKS5_UPSTREAM_STATUS_TIMEOUT: Duration = Duration::from_secs(18);
@@ -142,6 +149,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
 
 struct FailoverGate {
     last_all_failed: Option<Instant>,
+    /// Pool generation that could not get another session, and when.
+    last_grow_failed: Option<(u64, Instant)>,
 }
 
 #[derive(Clone)]
@@ -495,7 +504,7 @@ fn retire_mux_client(mux: MuxClient, mut shutdown_rx: watch::Receiver<bool>) {
     tokio::spawn(async move {
         let max_drain = tokio::time::Instant::now() + Duration::from_secs(3600);
         loop {
-            if mux.is_closed() || mux.active_streams() == 0 {
+            if mux.is_closed() || mux.is_unused() {
                 break;
             }
             if tokio::time::Instant::now() >= max_drain {
@@ -752,6 +761,7 @@ async fn perform_failover(
     metrics: &Arc<SharedMetrics>,
     shutdown_rx: &watch::Receiver<bool>,
     reason: &str,
+    keep_if_none: bool,
 ) -> Option<ActivePool> {
     let mut shutdown_wait = shutdown_rx.clone();
     let mut gate = tokio::select! {
@@ -783,7 +793,7 @@ async fn perform_failover(
     }
 
     // Coalesce probe storms when all transports just failed.
-    if (failed_gen.is_none() || current_snap.is_none())
+    if (failed_gen.is_none() || current_snap.is_none() || keep_if_none)
         && gate
             .last_all_failed
             .map(|t| t.elapsed() < FAILOVER_ALL_FAILED_COOLDOWN)
@@ -872,6 +882,11 @@ async fn perform_failover(
         }
         None => {
             gate.last_all_failed = Some(Instant::now());
+            let still_works = |p: &ActivePool| p.healthy_count() > 0;
+            if keep_if_none && active_lock.read().await.as_ref().is_some_and(still_works) {
+                tracing::warn!("tunnel pool is full and no transport accepts new sessions");
+                return None;
+            }
             let old_pool = active_lock.write().await.take();
             if let Some(old) = old_pool {
                 retire_pool_sessions(old.sessions, shutdown_rx);
@@ -1106,16 +1121,24 @@ async fn handle_rotate_pool(
     Ok(msg)
 }
 
+enum PoolOpen {
+    Opened(MuxStream, u64),
+    /// At least one session works but has no free stream.
+    Full,
+    Failed,
+}
+
 async fn try_open_on_pool(
     pool: &ActivePool,
     target_host: &str,
     target_port: u16,
     kind: ForwardStreamKind,
-) -> Option<(MuxStream, u64)> {
+) -> PoolOpen {
     let len = pool.sessions.len();
     if len == 0 {
-        return None;
+        return PoolOpen::Failed;
     }
+    let mut full = false;
 
     let start = pool.rr_cursor.fetch_add(1, Ordering::Relaxed);
     for offset in 0..len {
@@ -1135,12 +1158,101 @@ async fn try_open_on_pool(
                 sess.mux.open_socks5_stream(target_host, target_port).await
             }
         };
-        if let Ok(stream) = res {
-            return Some((stream, pool.generation));
+        match res {
+            Ok(stream) => return PoolOpen::Opened(stream, pool.generation),
+            Err(e) => full |= e.is::<SessionFull>(),
         }
     }
 
-    None
+    if full {
+        PoolOpen::Full
+    } else {
+        PoolOpen::Failed
+    }
+}
+
+enum Growth {
+    /// The pool with only the sessions that the caller has not tried yet.
+    Ready(ActivePool),
+    AtCapacity,
+    Failed,
+}
+
+/// Adds one session to a pool in which the caller could not open a stream on the `tried` ones.
+/// `maintain_pool_slots` removes the extra sessions again when the load is gone.
+async fn grow_full_pool(
+    tried: &HashSet<u64>,
+    active_lock: &RwLock<Option<ActivePool>>,
+    failover_mutex: &Mutex<FailoverGate>,
+    cfg: &Config,
+    psk: &[u8; 32],
+    metrics: &SharedMetrics,
+) -> Growth {
+    // One caller dials; the others wait here and then find the new session or the failure.
+    let mut gate = failover_mutex.lock().await;
+    let Some(mut pool) = active_lock.read().await.clone() else {
+        return Growth::Failed;
+    };
+    let is_new = |s: &PooledSession| !tried.contains(&s.id);
+    if pool
+        .sessions
+        .iter()
+        .any(|s| is_new(s) && !s.mux.is_closed() && !s.mux.is_full())
+    {
+        pool.sessions.retain(is_new);
+        return Growth::Ready(pool);
+    }
+    let target_size = cfg.pool.size.max(1);
+    if pool.healthy_count() >= target_size + MAX_EXTRA_SESSIONS {
+        tracing::warn!(
+            sessions = pool.healthy_count(),
+            "tunnel pool is full and cannot grow further"
+        );
+        return Growth::AtCapacity;
+    }
+    // Both are needed: each step can outlast the cooldown that the other one started.
+    let cooling = |t: Instant| t.elapsed() < FAILOVER_ALL_FAILED_COOLDOWN;
+    if gate.last_all_failed.is_some_and(cooling)
+        || gate
+            .last_grow_failed
+            .is_some_and(|(generation, t)| generation == pool.generation && cooling(t))
+    {
+        return Growth::Failed;
+    }
+    // Some networks let a session log in and then cut or freeze it. Such a session must not reach
+    // users, so it has to carry a probe first, as in a failover.
+    let session = match dial_pool_session(&pool.exit_host, &pool.endpoint, psk, cfg).await {
+        Some(s) => {
+            let probe =
+                probe_existing_mux(&s.mux, s.endpoint.kind, s.endpoint.port, &cfg.probe).await;
+            (probe.is_ok_and(|p| p.ok) && !s.mux.is_closed()).then_some(s)
+        }
+        None => None,
+    };
+    let Some(session) = session else {
+        gate.last_grow_failed = Some((pool.generation, Instant::now()));
+        return Growth::Failed;
+    };
+    let mut grown = {
+        let mut guard = active_lock.write().await;
+        // The prober can drop the pool, but only holders of the mutex can replace it.
+        let Some(current) = guard.as_mut() else {
+            return Growth::Failed;
+        };
+        current.sessions.retain(|s| !s.mux.is_closed());
+        current.sessions.push(session);
+        current.clone()
+    };
+    metrics
+        .set_pool_status(grown.healthy_count(), target_size)
+        .await;
+    tracing::info!(
+        sessions = grown.sessions.len(),
+        target_size,
+        "all tunnel streams in use; added a pool session"
+    );
+    grown.sessions.retain(is_new);
+    Growth::Ready(grown)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1165,13 +1277,35 @@ async fn open_mux_stream_with_failover(
     tokio::select! {
         _ = wait_shutdown(&mut rx) => None,
         res = async {
-            let pool_opt = active_lock.read().await.clone();
-            let failed_gen = pool_opt.as_ref().map(|p| p.generation);
-            if let Some(ref pool) = pool_opt {
-                if let Some(res) = try_open_on_pool(pool, target_host, target_port, kind).await {
-                    return Some(res);
+            let mut pool_opt = active_lock.read().await.clone();
+            let mut failed_gen = None;
+            // Generation of the pool in which a session was full, so working.
+            let mut full_gen = None;
+            let mut tried = HashSet::new();
+            let mut attempts = 0;
+            while let Some(pool) = pool_opt.take() {
+                failed_gen = Some(pool.generation);
+                attempts += 1;
+                match try_open_on_pool(&pool, target_host, target_port, kind).await {
+                    PoolOpen::Opened(stream, generation) => return Some((stream, generation)),
+                    PoolOpen::Full => full_gen = failed_gen,
+                    // Only an added session failed; the full ones still work.
+                    PoolOpen::Failed if full_gen == failed_gen => {}
+                    PoolOpen::Failed => break,
+                }
+                // Busy is not broken: a failover here would move every user for nothing.
+                if cfg.mode == TunnelMode::Reverse || attempts == MAX_OPEN_ATTEMPTS {
+                    return None;
+                }
+                tried.extend(pool.sessions.iter().map(|s| s.id));
+                match grow_full_pool(&tried, active_lock, failover_mutex, cfg, psk, metrics).await {
+                    Growth::Ready(p) => pool_opt = Some(p),
+                    Growth::AtCapacity => return None,
+                    Growth::Failed => {}
                 }
             }
+            // Try the other transports, but keep a pool with full sessions if none works.
+            let keep_if_none = full_gen.is_some() && full_gen == failed_gen;
 
             if cfg.mode == TunnelMode::Reverse {
                 return None;
@@ -1187,10 +1321,15 @@ async fn open_mux_stream_with_failover(
                 metrics,
                 shutdown_rx,
                 "on-demand stream recovery",
+                keep_if_none,
             )
             .await
             {
-                return try_open_on_pool(&recovered, target_host, target_port, kind).await;
+                if let PoolOpen::Opened(stream, generation) =
+                    try_open_on_pool(&recovered, target_host, target_port, kind).await
+                {
+                    return Some((stream, generation));
+                }
             }
 
             None
@@ -1310,17 +1449,40 @@ async fn maintain_pool_slots(
     let target_size = cfg.pool.size.max(1);
     let max_age = cfg.pool.max_session_age_secs;
 
-    let mut replace_indices = Vec::new();
-    for (idx, sess) in pool.sessions.iter().enumerate() {
-        let aged = max_age > 0 && sess.created_at.elapsed().as_secs() >= max_age;
-        if sess.mux.is_closed() || aged {
-            replace_indices.push(idx);
+    // Closed sessions carry nothing, so drop them first; the pool is then topped up below.
+    let pool = {
+        let mut guard = active_lock.write().await;
+        match guard.as_mut() {
+            Some(cur) if cur.generation == pool.generation => {
+                cur.sessions.retain(|s| !s.mux.is_closed());
+                cur.clone()
+            }
+            _ => return,
         }
-    }
+    };
+    let aged = |s: &PooledSession| max_age > 0 && s.created_at.elapsed().as_secs() >= max_age;
+    // Sessions added by `grow_full_pool` go when they are idle or due for rotation, but only once
+    // the load fits the configured size again with a quarter to spare.
+    let surplus = |sessions: &[PooledSession]| {
+        let load: usize = sessions.iter().map(|s| s.mux.active_streams()).sum();
+        if load * 4 <= target_size * SOFT_MAX_STREAMS * 3 {
+            sessions.len().saturating_sub(target_size)
+        } else {
+            0
+        }
+    };
+    let extra = surplus(&pool.sessions);
+    let replace_ids: Vec<u64> = pool
+        .sessions
+        .iter()
+        .filter(|s| aged(s))
+        .skip(extra)
+        .map(|s| s.id)
+        .collect();
     let missing = target_size.saturating_sub(pool.sessions.len());
-    let total_needed = replace_indices.len() + missing;
+    let total_needed = replace_ids.len() + missing;
 
-    if total_needed == 0 {
+    if total_needed == 0 && extra == 0 {
         metrics
             .set_pool_status(pool.healthy_count(), target_size)
             .await;
@@ -1335,7 +1497,7 @@ async fn maintain_pool_slots(
         res = futures::future::join_all(futs) => res.into_iter().flatten().collect(),
     };
 
-    if replacements.is_empty() {
+    if replacements.is_empty() && extra == 0 {
         let cur_healthy = active_lock
             .read()
             .await
@@ -1361,11 +1523,11 @@ async fn maintain_pool_slots(
         let mut guard = active_lock.write().await;
         if let Some(ref mut cur_pool) = *guard {
             if cur_pool.generation == pool.generation {
-                for idx in replace_indices {
-                    if idx < cur_pool.sessions.len() {
+                for id in replace_ids {
+                    let slot = cur_pool.sessions.iter_mut().find(|s| s.id == id);
+                    if let Some(slot) = slot {
                         if let Some(new_sess) = replacements.pop() {
-                            let old_sess = std::mem::replace(&mut cur_pool.sessions[idx], new_sess);
-                            retired.push(old_sess);
+                            retired.push(std::mem::replace(slot, new_sess));
                             rotated_count += 1;
                         }
                     }
@@ -1377,6 +1539,15 @@ async fn maintain_pool_slots(
                     } else {
                         break;
                     }
+                }
+                // Checked again here: the dials above take time and the load may have changed.
+                while surplus(&cur_pool.sessions) > 0 {
+                    let unneeded = cur_pool
+                        .sessions
+                        .iter()
+                        .position(|s| aged(s) || s.mux.active_streams() == 0);
+                    let Some(pos) = unneeded else { break };
+                    retired.push(cur_pool.sessions.remove(pos));
                 }
                 updated_healthy = Some(cur_pool.healthy_count());
             }
@@ -1438,6 +1609,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
     let active_lock: Arc<RwLock<Option<ActivePool>>> = Arc::new(RwLock::new(None));
     let failover_mutex = Arc::new(Mutex::new(FailoverGate {
         last_all_failed: None,
+        last_grow_failed: None,
     }));
     let generation_counter = Arc::new(AtomicU64::new(1));
     let max_conns = if cfg.limits.max_conns == 0 {
@@ -1972,6 +2144,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                                 &metrics,
                                 &shutdown_handle,
                                 &reason,
+                                false,
                             )
                             .await
                             .is_some()
@@ -2173,12 +2346,14 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                             }
                         };
                         let Ok(permit) = Arc::clone(&client_conn_sem).try_acquire_owned() else {
+                            metrics.rejected_conns.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(peer = %peer, "entry SOCKS5 connection limit reached; dropping");
                             continue;
                         };
                         let ip_guard = match limiter.try_acquire_conn(peer.ip()) {
                             Ok(g) => g,
                             Err(rej) => {
+                                metrics.rejected_conns.fetch_add(1, Ordering::Relaxed);
                                 tracing::warn!(peer = %peer, reason = %rej, "entry SOCKS5 connection rejected by [limits]");
                                 continue;
                             }
@@ -2342,12 +2517,14 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                             }
                         };
                         let Ok(permit) = Arc::clone(&client_conn_sem).try_acquire_owned() else {
+                            metrics.rejected_conns.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(peer = %peer, "entry HTTP proxy connection limit reached; dropping");
                             continue;
                         };
                         let ip_guard = match limiter.try_acquire_conn(peer.ip()) {
                             Ok(g) => g,
                             Err(rej) => {
+                                metrics.rejected_conns.fetch_add(1, Ordering::Relaxed);
                                 tracing::warn!(peer = %peer, reason = %rej, "entry HTTP proxy rejected by [limits]");
                                 let _ = http_proxy::send_http_proxy_error(&mut inbound, 429, "Too Many Requests").await;
                                 continue;
@@ -2619,6 +2796,7 @@ async fn spawn_forward_rule(
                             }
                         };
                         let Ok(permit) = Arc::clone(&client_conn_sem).try_acquire_owned() else {
+                            metrics.rejected_conns.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(
                                 peer = %peer,
                                 listen = %bound_addr,
@@ -2629,6 +2807,7 @@ async fn spawn_forward_rule(
                         let ip_guard = match limiter.try_acquire_conn(peer.ip()) {
                             Ok(g) => g,
                             Err(rej) => {
+                                metrics.rejected_conns.fetch_add(1, Ordering::Relaxed);
                                 tracing::warn!(
                                     peer = %peer,
                                     listen = %bound_addr,
@@ -2961,5 +3140,407 @@ mod failover_gate_tests {
         assert!(gate(16, 15, 8, 2));
         assert!(!gate(16, 15, 3, 1));
         assert!(gate(16, 15, 4, 1));
+    }
+}
+
+#[cfg(test)]
+mod full_pool_tests {
+    use super::*;
+    use crate::config::Role;
+    use crate::engine::exit;
+
+    fn node_cfg(role: &str, psk: &str, port: u16, target: u16) -> Config {
+        toml::from_str(&format!(
+            r#"
+            role = "{role}"
+            psk = "{psk}"
+            exit_host = "127.0.0.1"
+            metrics_addr = "127.0.0.1:0"
+            [[transports]]
+            kind = "tcp-mux"
+            port = {port}
+            [[forwards]]
+            listen_port = 0
+            target_host = "127.0.0.1"
+            target_port = {target}
+            proto = "tcp"
+            [pool]
+            size = 1
+            [probe]
+            interval_secs = 1
+            frames = 4
+            fail_threshold = 1
+            "#
+        ))
+        .unwrap()
+    }
+
+    async fn hello_server() -> u16 {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = target.accept().await {
+                let _ = sock.write_all(b"hello").await;
+            }
+        });
+        port
+    }
+
+    async fn expect_hello(forward: SocketAddr) {
+        let mut sock = tokio::net::TcpStream::connect(forward).await.unwrap();
+        let mut buf = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(8), sock.read_exact(&mut buf))
+            .await
+            .expect("no reply through a full pool")
+            .expect("connection refused by a full pool");
+        assert_eq!(&buf, b"hello");
+    }
+
+    async fn sessions(entry: &EntryHandle) -> Vec<PooledSession> {
+        let guard = entry.forward_ctx.active_lock.read().await;
+        guard
+            .as_ref()
+            .map(|p| p.sessions.clone())
+            .unwrap_or_default()
+    }
+
+    /// Waits for the first session and takes every user stream it has.
+    async fn fill_first_session(entry: &EntryHandle) -> (PooledSession, Vec<MuxStream>) {
+        while sessions(entry).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let first = sessions(entry).await[0].clone();
+        let mut held = Vec::new();
+        while held.len() < SOFT_MAX_STREAMS {
+            held.push(first.mux.open_probe_stream().await.unwrap());
+        }
+        (first, held)
+    }
+
+    /// Passes the first tunnel session on, then refuses new ones.
+    async fn one_session_relay(exit_port: u16) -> u16 {
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut a, _) = relay.accept().await.unwrap();
+            drop(relay);
+            let mut b = tokio::net::TcpStream::connect(("127.0.0.1", exit_port))
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+        });
+        port
+    }
+
+    /// Its peer never answers, so yamux opens no more streams after the 256 taken here.
+    async fn stalled_session(
+        endpoint: &TransportEndpoint,
+    ) -> (PooledSession, (tokio::io::DuplexStream, Vec<MuxStream>)) {
+        let (client, silent_peer) = tokio::io::duplex(1 << 20);
+        let session = PooledSession {
+            id: next_session_id(),
+            mux: MuxClient::spawn(Box::new(client), None),
+            endpoint: endpoint.clone(),
+            created_at: Instant::now(),
+        };
+        let mut stuck = Vec::new();
+        for _ in 0..256 {
+            stuck.push(session.mux.open_probe_stream().await.unwrap());
+        }
+        (session, (silent_peer, stuck))
+    }
+
+    /// An added session that does not work says nothing about the full ones next to it.
+    #[tokio::test]
+    async fn full_pool_is_kept_when_the_added_session_fails() {
+        let target_port = hello_server().await;
+        let psk = crate::config::generate_psk_hex();
+        let exit = exit::start_exit(node_cfg("exit", &psk, 0, target_port))
+            .await
+            .unwrap();
+        let relay_port = one_session_relay(exit.bound_transports[0].port).await;
+        let mut cfg = node_cfg("entry", &psk, relay_port, target_port);
+        cfg.probe.interval_secs = 60;
+        let entry = start_entry(cfg).await.unwrap();
+        let (first, held) = fill_first_session(&entry).await;
+        let (stalled, _peer) = stalled_session(&first.endpoint).await;
+        let forward = entry.bound_forwards[0].1;
+
+        // The client finds the pool full and waits here to grow it; the bad session comes first.
+        let gate = entry.forward_ctx.failover_mutex.lock().await;
+        let mut refused = tokio::net::TcpStream::connect(forward).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let lock = &entry.forward_ctx.active_lock;
+        lock.write().await.as_mut().unwrap().sessions.push(stalled);
+        drop(gate);
+
+        let got = tokio::time::timeout(Duration::from_secs(12), refused.read(&mut [0u8; 1])).await;
+        assert!(matches!(got, Ok(Ok(0) | Err(_))), "got: {got:?}");
+        let kept = sessions(&entry).await;
+        assert!(kept.iter().any(|s| s.id == first.id), "full pool dropped");
+
+        drop(held);
+        expect_hello(forward).await;
+        assert_eq!(entry.metrics.failovers_total.load(Ordering::Relaxed), 0);
+        entry.shutdown();
+        exit.shutdown();
+    }
+
+    /// With nowhere else to go, the working sessions must stay and serve again when streams free up.
+    #[tokio::test]
+    async fn full_pool_is_kept_when_no_transport_takes_new_sessions() {
+        let target_port = hello_server().await;
+        let psk = crate::config::generate_psk_hex();
+        let exit = exit::start_exit(node_cfg("exit", &psk, 0, target_port))
+            .await
+            .unwrap();
+        let relay_port = one_session_relay(exit.bound_transports[0].port).await;
+        let mut cfg = node_cfg("entry", &psk, relay_port, target_port);
+        cfg.probe.interval_secs = 60;
+        let entry = start_entry(cfg).await.unwrap();
+        let (first, held) = fill_first_session(&entry).await;
+        let forward = entry.bound_forwards[0].1;
+
+        let mut refused = tokio::net::TcpStream::connect(forward).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(8), refused.read(&mut [0u8; 1])).await;
+        assert!(matches!(got, Ok(Ok(0) | Err(_))), "got: {got:?}");
+        assert_eq!(sessions(&entry).await[0].id, first.id);
+
+        drop(held);
+        expect_hello(forward).await;
+        entry.shutdown();
+        exit.shutdown();
+    }
+
+    /// One full and one stalled session: the client needs a new session, not endless retries.
+    #[tokio::test]
+    async fn full_and_stalled_sessions_still_get_a_new_one() {
+        let target_port = hello_server().await;
+        let psk = crate::config::generate_psk_hex();
+        let exit = exit::start_exit(node_cfg("exit", &psk, 0, target_port))
+            .await
+            .unwrap();
+        let mut cfg = node_cfg("entry", &psk, exit.bound_transports[0].port, target_port);
+        cfg.probe.interval_secs = 60;
+        let entry = start_entry(cfg).await.unwrap();
+        let (first, _held) = fill_first_session(&entry).await;
+
+        let (stalled, _peer) = stalled_session(&first.endpoint).await;
+        let lock = &entry.forward_ctx.active_lock;
+        lock.write().await.as_mut().unwrap().sessions.push(stalled);
+
+        expect_hello(entry.bound_forwards[0].1).await;
+        assert_eq!(sessions(&entry).await.len(), 3);
+        assert_eq!(entry.metrics.failovers_total.load(Ordering::Relaxed), 0);
+
+        // If others fill the new session first, the client must not go back to the stalled one.
+        let mut _taken = Vec::new();
+        let added = sessions(&entry).await[2].clone();
+        while _taken.len() < SOFT_MAX_STREAMS {
+            _taken.push(added.mux.open_probe_stream().await.unwrap());
+        }
+        let started = Instant::now();
+        let tried: HashSet<u64> = sessions(&entry).await.iter().map(|s| s.id).collect();
+        let ctx = &entry.forward_ctx;
+        let cfg = read_live_cfg(&ctx.live_cfg);
+        let growth = grow_full_pool(
+            &tried,
+            &ctx.active_lock,
+            &ctx.failover_mutex,
+            &cfg,
+            &ctx.psk,
+            &ctx.metrics,
+        );
+        let Growth::Ready(offered) = growth.await else {
+            panic!("the pool did not grow");
+        };
+        assert!(offered.sessions.iter().all(|s| !tried.contains(&s.id)));
+        assert_eq!(offered.sessions.len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        entry.shutdown();
+        exit.shutdown();
+    }
+
+    #[derive(Clone, Copy)]
+    enum AfterLogin {
+        Cut,
+        Freeze,
+    }
+
+    /// Passes the first tunnel session on. Later ones may log in and are then cut or frozen.
+    /// Also returns the number of those.
+    async fn login_only_relay(exit_port: u16, then: AfterLogin) -> (u16, Arc<AtomicUsize>) {
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        let later = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&later);
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((mut a, _)) = relay.accept().await {
+                let pass_all = std::mem::replace(&mut first, false);
+                if !pass_all {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                tokio::spawn(async move {
+                    let mut b = tokio::net::TcpStream::connect(("127.0.0.1", exit_port))
+                        .await
+                        .unwrap();
+                    if pass_all {
+                        let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                        return;
+                    }
+                    let mut buf = [0u8; 512];
+                    for step in 0..3 {
+                        let (from, to) = if step == 1 {
+                            (&mut b, &mut a)
+                        } else {
+                            (&mut a, &mut b)
+                        };
+                        let n = from.read(&mut buf).await.unwrap_or(0);
+                        let _ = to.write_all(&buf[..n]).await;
+                    }
+                    if matches!(then, AfterLogin::Freeze) {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                });
+            }
+        });
+        (port, later)
+    }
+
+    /// Sessions that log in but carry nothing must not reach users, fill the pool or block the
+    /// move to a transport that works.
+    async fn many_clients_with_login_only_sessions(then: AfterLogin) {
+        let target_port = hello_server().await;
+        let psk = crate::config::generate_psk_hex();
+        let mut exit_cfg = node_cfg("exit", &psk, 0, target_port);
+        let mut ws = exit_cfg.transports[0].clone();
+        ws.kind = TransportKind::WsMux;
+        exit_cfg.transports.push(ws);
+        let exit = exit::start_exit(exit_cfg).await.unwrap();
+        let (relay_port, bad) = login_only_relay(exit.bound_transports[0].port, then).await;
+        let mut cfg = node_cfg("entry", &psk, relay_port, target_port);
+        cfg.probe.interval_secs = 60;
+        // As long as the cooldown, so that a cooldown from before a slow probe is over after it.
+        cfg.probe.timeout_secs = FAILOVER_ALL_FAILED_COOLDOWN.as_secs();
+        let entry = start_entry(cfg.clone()).await.unwrap();
+        let (first, held) = fill_first_session(&entry).await;
+        let forward = entry.bound_forwards[0].1;
+
+        // No other transport yet: clients are refused soon and the full session stays.
+        let refused = (0..70).map(|_| async move {
+            let mut sock = tokio::net::TcpStream::connect(forward).await.unwrap();
+            let mut buf = [0u8; 1];
+            let got = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf)).await;
+            assert!(matches!(got, Ok(Ok(0) | Err(_))), "got: {got:?}");
+        });
+        futures::future::join_all(refused).await;
+        let ids: Vec<u64> = sessions(&entry).await.iter().map(|s| s.id).collect();
+        assert_eq!(
+            ids,
+            [first.id],
+            "sessions that carry nothing are in the pool"
+        );
+        let dials = bad.load(Ordering::Relaxed);
+        assert!(dials <= 6, "{dials} dials for one full pool");
+
+        // Nothing worked a moment ago, so the next client is refused without another try.
+        let mut next = tokio::net::TcpStream::connect(forward).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), next.read(&mut [0u8; 1])).await;
+        assert!(matches!(got, Ok(Ok(0) | Err(_))), "no cooldown: {got:?}");
+        assert_eq!(bad.load(Ordering::Relaxed), dials);
+
+        cfg.transports.push(exit.bound_transports[1].clone());
+        entry.reload_config(cfg).await.unwrap();
+        tokio::time::sleep(FAILOVER_ALL_FAILED_COOLDOWN).await;
+        futures::future::join_all((0..70).map(|_| expect_hello(forward))).await;
+        let snap = entry.metrics.snapshot().await;
+        assert_eq!(snap.active_transport, Some(TransportKind::WsMux));
+        assert_eq!(snap.failovers_total, 1);
+        assert!(!first.mux.is_closed(), "streams in use were cut");
+        drop(held);
+        entry.shutdown();
+        exit.shutdown();
+    }
+
+    #[tokio::test]
+    async fn sessions_cut_after_login_do_not_block_a_failover() {
+        many_clients_with_login_only_sessions(AfterLogin::Cut).await;
+    }
+
+    #[tokio::test]
+    async fn sessions_frozen_after_login_do_not_block_a_failover() {
+        many_clients_with_login_only_sessions(AfterLogin::Freeze).await;
+    }
+
+    /// If the path refuses new sessions, a full pool must still move to a transport that works.
+    #[tokio::test]
+    async fn full_pool_that_cannot_grow_moves_to_another_transport() {
+        let target_port = hello_server().await;
+        let psk = crate::config::generate_psk_hex();
+        let mut exit_cfg = node_cfg("exit", &psk, 0, target_port);
+        let mut ws = exit_cfg.transports[0].clone();
+        ws.kind = TransportKind::WsMux;
+        exit_cfg.transports.push(ws);
+        let exit = exit::start_exit(exit_cfg).await.unwrap();
+
+        let relay_port = one_session_relay(exit.bound_transports[0].port).await;
+        let mut cfg = node_cfg("entry", &psk, relay_port, target_port);
+        cfg.probe.interval_secs = 60;
+        let entry = start_entry(cfg.clone()).await.unwrap();
+        let (first, held) = fill_first_session(&entry).await;
+        cfg.transports.push(exit.bound_transports[1].clone());
+        entry.reload_config(cfg).await.unwrap();
+
+        let forward = entry.bound_forwards[0].1;
+        futures::future::join_all((0..8).map(|_| expect_hello(forward))).await;
+        let snap = entry.metrics.snapshot().await;
+        assert_eq!(snap.active_transport, Some(TransportKind::WsMux));
+        assert_eq!(snap.failovers_total, 1);
+        assert!(!first.mux.is_closed(), "streams in use were cut");
+        drop(held);
+        entry.shutdown();
+        exit.shutdown();
+    }
+
+    /// A pool with no free streams is busy, not broken: it must get another session instead of a
+    /// failover, and give the session back when the load is gone.
+    #[tokio::test]
+    async fn full_pool_grows_instead_of_failing_over() {
+        let target_port = hello_server().await;
+        let psk = crate::config::generate_psk_hex();
+        let exit = exit::start_exit(node_cfg("exit", &psk, 0, target_port))
+            .await
+            .unwrap();
+        let tunnel_port = exit.bound_transports[0].port;
+        let cfg = node_cfg("entry", &psk, tunnel_port, target_port);
+        assert_eq!(cfg.role, Role::Entry);
+        let entry = start_entry(cfg).await.unwrap();
+        let (first, held) = fill_first_session(&entry).await;
+        let forward = entry.bound_forwards[0].1;
+        futures::future::join_all((0..8).map(|_| expect_hello(forward))).await;
+
+        // Let the prober look at the full session too.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let grown = sessions(&entry).await;
+        assert_eq!(
+            grown.len(),
+            2,
+            "eight waiting clients need one extra session"
+        );
+        assert_eq!(grown[0].id, first.id, "the full session was replaced");
+        assert_eq!(entry.metrics.failovers_total.load(Ordering::Relaxed), 0);
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sessions(&entry).await.len() > 1 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the extra session was kept without load");
+        assert_eq!(entry.metrics.failovers_total.load(Ordering::Relaxed), 0);
+        entry.shutdown();
+        exit.shutdown();
     }
 }

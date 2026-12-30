@@ -146,7 +146,8 @@ fn default_max_conns() -> usize {
 /// Optional global connection cap, per-IP connection cap, per-connection throughput cap, and daily UTC bandwidth cap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LimitsConfig {
-    /// Maximum concurrent client connections across all Entry listeners (`0` = unlimited).
+    /// Maximum concurrent TCP client connections across all Entry listeners (`0` = unlimited).
+    /// UDP forwards have their own peer table limit.
     #[serde(default = "default_max_conns")]
     pub max_conns: usize,
     /// Maximum concurrent connections per client IP (`0` = unlimited).

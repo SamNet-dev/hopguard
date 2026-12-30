@@ -11,30 +11,36 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-/// Multiplexed stream wrapper that tracks active stream count on its parent `MuxClient`.
+/// The session is healthy but has no free stream; use another session or add one.
+#[derive(Debug, thiserror::Error)]
+#[error("mux session at stream capacity")]
+pub struct SessionFull;
+
+/// One place in a session's stream count, taken before the stream is opened so that a burst of
+/// opens cannot pass the limit together.
+struct StreamSlot(Arc<AtomicUsize>);
+
+impl StreamSlot {
+    fn reserve(count: &Arc<AtomicUsize>, limit: usize) -> std::result::Result<Self, SessionFull> {
+        count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .map(|_| Self(Arc::clone(count)))
+            .map_err(|_| SessionFull)
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Multiplexed stream wrapper that holds its place in the stream count of its `MuxClient`.
 pub struct MuxStream {
     inner: Compat<yamux::Stream>,
-    active_counter: Option<Arc<AtomicUsize>>,
-}
-
-impl MuxStream {
-    fn from_compat(inner: Compat<yamux::Stream>, active_counter: Option<Arc<AtomicUsize>>) -> Self {
-        if let Some(ref c) = active_counter {
-            c.fetch_add(1, Ordering::Relaxed);
-        }
-        Self {
-            inner,
-            active_counter,
-        }
-    }
-}
-
-impl Drop for MuxStream {
-    fn drop(&mut self) {
-        if let Some(ref c) = self.active_counter {
-            c.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
+    _slot: Option<StreamSlot>,
 }
 
 impl AsyncRead for MuxStream {
@@ -73,9 +79,14 @@ const STREAM_TYPE_FORWARD: u8 = 0x02;
 const STREAM_TYPE_UDP_FORWARD: u8 = 0x03;
 const STREAM_TYPE_SOCKS5: u8 = 0x04;
 pub const MAX_UDP_PAYLOAD: usize = 65507;
+/// Streams per session for user traffic. The rest, up to `PROBE_MAX_STREAMS`, is for probes.
 pub const SOFT_MAX_STREAMS: usize = 960;
-const YAMUX_MAX_NUM_STREAMS: usize = 1024;
-const YAMUX_MAX_CONN_RECV_WINDOW: usize = 512 * 1024 * 1024;
+const PROBE_MAX_STREAMS: usize = SOFT_MAX_STREAMS + 16;
+/// Going over this closes the whole session. yamux counts a dropped stream until it has told the
+/// peer, and Exit holds one until its connect attempt ends, so this is far above the limits here.
+const YAMUX_MAX_NUM_STREAMS: usize = 4096;
+/// yamux sets aside 256 KiB for each allowed stream; the rest lets busy streams grow their window.
+const YAMUX_MAX_CONN_RECV_WINDOW: usize = YAMUX_MAX_NUM_STREAMS * 256 * 1024 + 256 * 1024 * 1024;
 const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(4);
 const CLOSE_CONN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -251,8 +262,8 @@ impl SplitSendSize {
 
 fn build_yamux_config(split_send_size: Option<usize>) -> yamux::Config {
     let mut cfg = yamux::Config::default();
-    cfg.set_max_num_streams(YAMUX_MAX_NUM_STREAMS);
     cfg.set_max_connection_receive_window(Some(YAMUX_MAX_CONN_RECV_WINDOW));
+    cfg.set_max_num_streams(YAMUX_MAX_NUM_STREAMS);
     if let Some(split) = split_send_size {
         cfg.set_split_send_size(split);
     }
@@ -278,24 +289,28 @@ impl MuxClient {
             > = VecDeque::new();
             let mut open_closed = false;
 
-            let should_close = futures::future::poll_fn(|cx| {
-                if !open_closed {
-                    loop {
-                        match open_rx.poll_recv(cx) {
-                            Poll::Ready(Some(reply_tx)) => {
-                                if !reply_tx.is_closed() {
-                                    pending_opens.push_back(reply_tx);
-                                }
-                            }
-                            Poll::Ready(None) => {
-                                open_closed = true;
-                                break;
-                            }
-                            Poll::Pending => break,
-                        }
+            let should_close = futures::future::poll_fn(|cx| loop {
+                while !open_closed {
+                    match open_rx.poll_recv(cx) {
+                        Poll::Ready(Some(reply_tx)) => pending_opens.push_back(reply_tx),
+                        Poll::Ready(None) => open_closed = true,
+                        Poll::Pending => break,
                     }
                 }
 
+                // Runs before new streams are opened: this is where yamux forgets dropped streams,
+                // and an older Exit closes the session at 1024.
+                loop {
+                    match conn.poll_next_inbound(cx) {
+                        Poll::Ready(Some(Ok(unexpected))) => drop(unexpected),
+                        Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+                            return Poll::Ready(false);
+                        }
+                        Poll::Pending => break,
+                    }
+                }
+
+                let mut opened = false;
                 while let Some(reply_tx) = pending_opens.pop_front() {
                     if reply_tx.is_closed() {
                         continue;
@@ -307,6 +322,7 @@ impl MuxClient {
                             if is_err {
                                 return Poll::Ready(false);
                             }
+                            opened = true;
                         }
                         Poll::Pending => {
                             pending_opens.push_front(reply_tx);
@@ -318,20 +334,10 @@ impl MuxClient {
                 if open_closed && pending_opens.is_empty() {
                     return Poll::Ready(true);
                 }
-
-                loop {
-                    match conn.poll_next_inbound(cx) {
-                        Poll::Ready(Some(Ok(unexpected))) => {
-                            drop(unexpected);
-                        }
-                        Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
-                            return Poll::Ready(false);
-                        }
-                        Poll::Pending => break,
-                    }
+                // yamux must be polled again to listen to the streams just opened.
+                if !opened {
+                    return Poll::Pending;
                 }
-
-                Poll::Pending
             })
             .await;
 
@@ -364,13 +370,22 @@ impl MuxClient {
         self.active_streams.load(Ordering::Relaxed)
     }
 
-    async fn open_raw_stream(&self) -> Result<MuxStream> {
+    /// True when the session is healthy but cannot take another user stream.
+    pub fn is_full(&self) -> bool {
+        !self.is_closed() && self.active_streams() >= SOFT_MAX_STREAMS
+    }
+
+    /// True when this is the last handle to the session and no stream is open, so nobody can still
+    /// open one. The driver task holds the other reference.
+    pub fn is_unused(&self) -> bool {
+        Arc::strong_count(&self.closed) <= 2 && self.active_streams() == 0
+    }
+
+    async fn open_raw_stream(&self, limit: usize) -> Result<MuxStream> {
         if self.is_closed() {
             return Err(anyhow!("mux session is closed"));
         }
-        if self.active_streams() >= SOFT_MAX_STREAMS {
-            return Err(anyhow!("mux session at stream capacity"));
-        }
+        let slot = StreamSlot::reserve(&self.active_streams, limit)?;
         let (tx, rx) = oneshot::channel();
         self.open_tx
             .send(tx)
@@ -380,15 +395,19 @@ impl MuxClient {
             .await
             .map_err(|_| anyhow!("mux driver dropped stream request"))?
             .map_err(|e| anyhow!("failed opening yamux outbound stream: {e}"))?;
-        Ok(MuxStream::from_compat(
-            stream.compat(),
-            Some(Arc::clone(&self.active_streams)),
-        ))
+        Ok(MuxStream {
+            inner: stream.compat(),
+            _slot: Some(slot),
+        })
     }
 
     async fn open_stream_with_header(&self, header: StreamHeader) -> Result<MuxStream> {
         tokio::time::timeout(OPEN_STREAM_TIMEOUT, async {
-            let mut s = self.open_raw_stream().await?;
+            let limit = match header {
+                StreamHeader::Probe => PROBE_MAX_STREAMS,
+                _ => SOFT_MAX_STREAMS,
+            };
+            let mut s = self.open_raw_stream(limit).await?;
             header.write_to(&mut s).await?;
             Ok(s)
         })
@@ -456,14 +475,24 @@ where
             Ok(inbound) => {
                 let handler = Arc::clone(&handler);
                 tokio::spawn(async move {
-                    let mut stream = MuxStream::from_compat(inbound.compat(), None);
+                    let mut stream = MuxStream {
+                        inner: inbound.compat(),
+                        _slot: None,
+                    };
                     match tokio::time::timeout(
                         Duration::from_secs(5),
                         StreamHeader::read_from(&mut stream),
                     )
                     .await
                     {
-                        Ok(Ok(hdr)) => handler(hdr, stream).await,
+                        Ok(Ok(hdr)) => {
+                            // yamux acknowledges a stream with its first reply and allows only
+                            // 256 unacknowledged ones. An empty write acknowledges it now, so
+                            // slow or silent targets cannot block the session.
+                            if stream.write(&[]).await.is_ok() {
+                                handler(hdr, stream).await;
+                            }
+                        }
                         Ok(Err(e)) => {
                             tracing::debug!(error = %e, "failed reading mux stream header");
                         }
@@ -487,4 +516,56 @@ pub async fn close_mux_connection<T: futures::io::AsyncRead + futures::io::Async
     mut conn: yamux::Connection<T>,
 ) {
     let _ = futures::future::poll_fn(|cx| conn.poll_close(cx)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> MuxClient {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        tokio::spawn(run_mux_server(
+            Box::new(server),
+            None,
+            |_, mut stream| async move {
+                let _ = stream.read_to_end(&mut Vec::new()).await;
+            },
+        ));
+        MuxClient::spawn(Box::new(client), None)
+    }
+
+    /// Going over the yamux stream limit closes the whole session and every stream on it.
+    #[tokio::test]
+    async fn a_burst_of_opens_never_closes_the_session() {
+        let mux = session();
+        let opens = (0..1500).map(|_| mux.open_forward_stream("127.0.0.1", 80));
+        let results = futures::future::join_all(opens).await;
+
+        let opened = results.iter().filter(|r| r.is_ok()).count();
+        assert!(!mux.is_closed(), "the burst closed a session in use");
+        assert_eq!(opened, SOFT_MAX_STREAMS);
+        assert!(mux.is_full());
+        assert!(results
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .all(|e| e.is::<SessionFull>()));
+
+        // A full session is healthy, so probes must still get through.
+        drop(
+            mux.open_probe_stream()
+                .await
+                .expect("probe on a full session"),
+        );
+
+        // Replacing many streams at once must not count the dropped ones against the limit.
+        let mut held = results;
+        for _ in 0..5 {
+            drop(held);
+            assert_eq!(mux.active_streams(), 0);
+            let opens = (0..900).map(|_| mux.open_forward_stream("127.0.0.1", 80));
+            held = futures::future::join_all(opens).await;
+            let error = held.iter().find_map(|r| r.as_ref().err());
+            assert!(error.is_none(), "{error:?}");
+        }
+    }
 }

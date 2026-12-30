@@ -29,6 +29,7 @@ OPT_FORWARDS=()
 OPT_TOKEN=""
 OPT_SNI=""
 OPT_WS_HOST=""
+OPT_MAX_CONNS=""
 OPT_MAX_CONNS_PER_IP=""
 OPT_MAX_KBPS_PER_CONN=""
 OPT_MAX_DAILY_GB=""
@@ -78,6 +79,7 @@ Non-Interactive Install Options:
   --token <hg1://...>    Pairing token from Exit server (required for --role entry)
   --sni <DOMAIN>         Override TLS/WSS SNI domain (Exit)
   --ws-host <DOMAIN>     Custom HTTP Host header for ws-mux/wss (CDNs: ws-mux only)
+  --max-conns <N>        Max concurrent client connections on Entry (default: 2048, 0 = unlimited)
   --max-conns-per-ip <N> Max concurrent connections per client IP (0 = unlimited)
   --max-kbps-per-conn <K> Max throughput per connection in KiB/s (0 = unlimited)
   --max-daily-gb <GB>    Max daily UTC bandwidth quota in GiB (0 = unlimited)
@@ -198,6 +200,11 @@ while [[ $# -gt 0 ]]; do
     --ws-host)
       require_arg "$1" "$#"
       OPT_WS_HOST="$2"
+      shift 2
+      ;;
+    --max-conns)
+      require_arg "$1" "$#"
+      OPT_MAX_CONNS="$2"
       shift 2
       ;;
     --max-conns-per-ip)
@@ -781,6 +788,9 @@ else
       if [[ -n "${OPT_WS_HOST}" ]]; then
         INIT_CMD+=(--ws-host "${OPT_WS_HOST}")
       fi
+      if [[ -n "${OPT_MAX_CONNS}" ]]; then
+        INIT_CMD+=(--max-conns "${OPT_MAX_CONNS}")
+      fi
       if [[ -n "${OPT_MAX_CONNS_PER_IP}" ]]; then
         INIT_CMD+=(--max-conns-per-ip "${OPT_MAX_CONNS_PER_IP}")
       fi
@@ -828,6 +838,9 @@ else
       fi
       if [[ -n "${OPT_SPLIT_SEND_KIB}" ]]; then
         INIT_CMD+=(--split-send-kib "${OPT_SPLIT_SEND_KIB}")
+      fi
+      if [[ -n "${OPT_MAX_CONNS}" ]]; then
+        INIT_CMD+=(--max-conns "${OPT_MAX_CONNS}")
       fi
       if [[ -n "${OPT_MAX_CONNS_PER_IP}" ]]; then
         INIT_CMD+=(--max-conns-per-ip "${OPT_MAX_CONNS_PER_IP}")

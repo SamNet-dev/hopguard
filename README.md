@@ -117,7 +117,7 @@ HopGuard eliminates all of these in one static binary:
 | **Cloudflare CDN WS Fronting** | `--ws-host cdn.yourdomain.com` sets a custom HTTP `Host:` header so `ws-mux` can pass through Cloudflare/Arvan/Gcore |
 | **Zero-Downtime `SIGHUP` Reload** | `systemctl reload hopguard` / `kill -HUP` live-updates `[[forwards]]` and `backup_exits` without dropping active user tunnels |
 | **Terminal QR Codes (`hopguard qr`)** | Zero-dependency ISO/IEC 18004 Unicode half-block QR codes for `socks5://` and `http://` URIs (scan directly in `v2rayNG`, `Shadowrocket`, `Hiddify`, `Nekobox`) |
-| **Global / Per-IP & Bandwidth Limits** | `[limits]` enforces `max_conns` (global Entry connection cap, default 2048), `max_conns_per_ip` (RAII leak-free), `max_kbps_per_conn` token-bucket throttling, and `max_daily_gb` UTC quota caps |
+| **Global / Per-IP & Bandwidth Limits** | `[limits]` enforces `max_conns` (TCP connection cap for the whole Entry, default 2048), `max_conns_per_ip` (RAII leak-free), `max_kbps_per_conn` token-bucket throttling, and `max_daily_gb` UTC quota caps |
 | **Multi-Exit & Reverse-Dial** | `--backup-exit` automatic cross-Exit failover + `--mode reverse` (`Exit → Entry`) for NAT/strict firewalls |
 | **Log Rotation & Caps** | Built-in `--log-file` size rotation (10 MB × 5), systemd `MemoryMax=512M` / `TasksMax=4096`, journald (`200M` / `7d`), and `logrotate` |
 | **Linux Kernel Tuning** | `hopguard tune --apply` writes `/etc/sysctl.d/99-hopguard.conf` (BBR, `fq`, 16 MB buffers, TFO, MTU probing; OpenVZ/LXC safe) |
@@ -186,7 +186,7 @@ hopguard service --config /etc/hopguard/config.toml --apply
 
 ### Option B: Single-Server Client Mode (1 Foreign VPS — No Domestic Relay Needed)
 
-Only have **1 foreign VPS**? Initialize **Exit** with built-in proxies enabled, then run `hopguard client` straight on your **Windows PC, Linux desktop, or LAN/OpenWrt router** (downloads available on [Releases](https://github.com/SamNet-dev/hopguard/releases/tag/v1)):
+Only have **1 foreign VPS**? Initialize **Exit** with built-in proxies enabled, then run `hopguard client` straight on your **Windows PC, Linux desktop, or LAN/OpenWrt router** (downloads available on [Releases](https://github.com/SamNet-dev/hopguard/releases/latest)):
 
 ```bash
 # 1. On your single foreign Exit VPS:

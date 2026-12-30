@@ -93,6 +93,9 @@ pub struct StatusSnapshot {
     pub uptime_secs: u64,
     pub active_conns: u64,
     pub total_conns: u64,
+    /// TCP connections refused by `[limits]` on Entry.
+    #[serde(default)]
+    pub rejected_conns: u64,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
     pub failovers_total: u64,
@@ -104,6 +107,7 @@ pub struct StatusSnapshot {
 pub struct SharedMetrics {
     pub active_conns: AtomicU64,
     pub total_conns: AtomicU64,
+    pub rejected_conns: AtomicU64,
     pub bytes_tx: AtomicU64,
     pub bytes_rx: AtomicU64,
     pub failovers_total: AtomicU64,
@@ -131,6 +135,7 @@ impl SharedMetrics {
         Arc::new(Self {
             active_conns: AtomicU64::new(0),
             total_conns: AtomicU64::new(0),
+            rejected_conns: AtomicU64::new(0),
             bytes_tx: AtomicU64::new(0),
             bytes_rx: AtomicU64::new(0),
             failovers_total: AtomicU64::new(0),
@@ -337,6 +342,7 @@ impl SharedMetrics {
             uptime_secs: now_unix().saturating_sub(st.started_at_unix),
             active_conns: self.active_conns.load(Ordering::Relaxed),
             total_conns: self.total_conns.load(Ordering::Relaxed),
+            rejected_conns: self.rejected_conns.load(Ordering::Relaxed),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
             failovers_total: self.failovers_total.load(Ordering::Relaxed),
@@ -355,6 +361,9 @@ impl SharedMetrics {
              # HELP hopguard_total_conns Total forwarded connections handled\n\
              # TYPE hopguard_total_conns counter\n\
              hopguard_total_conns {}\n\
+             # HELP hopguard_rejected_conns TCP connections refused by [limits]\n\
+             # TYPE hopguard_rejected_conns counter\n\
+             hopguard_rejected_conns {}\n\
              # HELP hopguard_bytes_tx Total bytes transmitted through tunnel\n\
              # TYPE hopguard_bytes_tx counter\n\
              hopguard_bytes_tx {}\n\
@@ -377,6 +386,7 @@ impl SharedMetrics {
              # TYPE hopguard_transport_score gauge\n",
             snap.active_conns,
             snap.total_conns,
+            snap.rejected_conns,
             snap.bytes_tx,
             snap.bytes_rx,
             snap.failovers_total,
@@ -654,7 +664,7 @@ pub async fn spawn_metrics_server(
                             ("GET", "/") => (
                                 "HTTP/1.1 200 OK",
                                 "text/html; charset=utf-8",
-                                WEBUI_HTML.to_string(),
+                                WEBUI_HTML.replace("__VERSION__", env!("CARGO_PKG_VERSION")),
                             ),
                             ("GET", "/health") => (
                                 "HTTP/1.1 200 OK",
@@ -919,6 +929,17 @@ mod tests {
         s.read_to_string(&mut resp).await.unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
         assert!(resp.contains("hg1://secret"));
+
+        let mut page = TcpStream::connect(bound).await.unwrap();
+        page.write_all(
+            format!("GET / HTTP/1.1\r\nHost: {bound}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut html = String::new();
+        page.read_to_string(&mut html).await.unwrap();
+        assert!(html.contains(concat!("HopGuard v", env!("CARGO_PKG_VERSION"))));
+        assert!(!html.contains("__VERSION__"));
 
         // Content-Length > MAX_HTTP_REQ_BYTES -> 413 Payload Too Large
         let mut s2 = TcpStream::connect(bound).await.unwrap();

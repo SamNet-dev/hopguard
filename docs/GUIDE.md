@@ -479,23 +479,30 @@ sudo systemctl reload hopguard
 - If a new port cannot be opened, the reload is cancelled and the previous forwards keep running. Check `journalctl -u hopguard`.
 - Settings that need a restart (such as `psk`, `[limits]`, `[port_hop]` or listen ports of the proxies) are named in the log line as `restart to apply: ...`.
 
-### Per-IP Connection Cap, Per-Connection Rate Limit & Daily Quota (`[limits]`)
+### Global and Per-IP Connection Caps, Per-Connection Rate Limit & Daily Quota (`[limits]`)
 
 ```toml
 [limits]
-max_conns = 4096           # global concurrent Entry connections (default 2048, 0 = unlimited)
+max_conns = 4096           # concurrent TCP connections on Entry, all listeners together (default 2048, 0 = unlimited)
 max_conns_per_ip = 32      # 0 = unlimited
 max_kbps_per_conn = 4096   # KiB/s per connection (0 = unlimited)
 max_daily_gb = 100         # Total UTC daily GiB cap on Entry (0 = unlimited)
 ```
 
-The limits cover TCP forwards, UDP forwards and both proxies. For UDP, each client address and port counts as one connection. The daily quota is checked when a connection opens, so one that is already open can go past it.
+`max_conns` covers TCP forwards and both proxies. The other limits also cover UDP forwards. For UDP, each client address and port counts as one connection. The daily quota is checked when a connection opens, so one that is already open can go past it.
+
+Raising `max_conns`:
+
+- Update Exit as well as Entry. An older Exit can hold up a session once 256 of its connections wait for a target that has not answered.
+- Each tunnel session carries up to 960 connections. When all sessions are full, Entry adds sessions on the same transport and removes them when the load drops, so you do not need to raise `pool.size` for this. In reverse mode Exit opens the sessions, so there the limit is `pool.size` x 960.
+- Memory is the next limit. In a local test, 4000 light connections used about 240 MB on each server; busy downloads use more. The systemd unit stops the service at `MemoryMax=512M`, so raise that (`systemctl edit hopguard`) on servers with many thousands of connections.
+- `hopguard_rejected_conns` in `/metrics` counts the TCP connections refused by `[limits]`. If it grows, a limit is too low or one client opens too many.
 
 ---
 
 ## 9. Single-Server Client Mode (`hopguard client` — 1 Foreign VPS)
 
-Do you only have **one foreign Exit VPS** and no domestic relay server? **Single-Server Client Mode** runs HopGuard directly on your **Windows PC, Linux desktop, or LAN/OpenWrt router** (download prebuilt Windows `.exe` / Linux binaries from [Releases](https://github.com/SamNet-dev/hopguard/releases/tag/v1)) and dials your single Exit VPS over all 4 self-healing transports (including any custom `--tls-port`/`--wss-port`/`--ws-port`/`--tcp-port`, Cloudflare CDN `--ws-host`, and `--port-hop`):
+Do you only have **one foreign Exit VPS** and no domestic relay server? **Single-Server Client Mode** runs HopGuard directly on your **Windows PC, Linux desktop, or LAN/OpenWrt router** (download prebuilt Windows `.exe` / Linux binaries from [Releases](https://github.com/SamNet-dev/hopguard/releases/latest)) and dials your single Exit VPS over all 4 self-healing transports (including any custom `--tls-port`/`--wss-port`/`--ws-port`/`--tcp-port`, Cloudflare CDN `--ws-host`, and `--port-hop`):
 
 1. **On your single foreign Exit VPS**, initialize Exit with built-in proxies enabled:
    ```bash

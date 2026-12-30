@@ -2245,6 +2245,7 @@ mod tests {
             uptime_secs: 745,
             active_conns: 5,
             total_conns: 42,
+            rejected_conns: 0,
             bytes_tx: 10_485_760,
             bytes_rx: 52_428_800,
             failovers_total: 1,

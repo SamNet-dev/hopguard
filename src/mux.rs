@@ -22,12 +22,19 @@ struct StreamSlot(Arc<AtomicUsize>);
 
 impl StreamSlot {
     fn reserve(count: &Arc<AtomicUsize>, limit: usize) -> std::result::Result<Self, SessionFull> {
-        count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .map(|_| Self(Arc::clone(count)))
-            .map_err(|_| SessionFull)
+        let mut taken = count.load(Ordering::Relaxed);
+        while taken < limit {
+            match count.compare_exchange_weak(
+                taken,
+                taken + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(Self(Arc::clone(count))),
+                Err(now) => taken = now,
+            }
+        }
+        Err(SessionFull)
     }
 }
 

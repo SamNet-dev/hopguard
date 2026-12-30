@@ -103,7 +103,7 @@ HopGuard eliminates all of these in one static binary:
 | **Multi-Connection Pooling** | `pool.size` (`1–16` parallel sessions per transport, default `2`) + `max_session_age_secs` (`300s`) rotation to defeat per-flow throttling and cutoffs |
 | **Deterministic Port-Hopping** | `HMAC-SHA256(psk, epoch_window)` synchronized Entry/Exit port rotation across `[base_port, base_port + span)` (default `20000–20999`, `300s` interval) |
 | **Non-ICMP Sustained Probe** | 24 × 1 KB sequenced echo frames; detects 6–10 packet graylist `cutoff_at`, `p50`/`p95` ms, Mbps, and `0–100` score |
-| **Automatic Failover** | Parallel re-probe across all transports on `fail_threshold` (`2`) failures or session drop; atomic swap |
+| **Automatic Failover** | Parallel re-probe across all transports after `fail_threshold` (`2`) failed probes in a row, once the rest of the pool is confirmed to be failing too, or when no session is left; atomic swap |
 | **Full TCP & UDP Forwarding** | `--forward LISTEN:TARGET[/tcp\|udp\|both]` or `LISTEN:HOST:TARGET[/tcp\|udp\|both]` (multiple rules) |
 | **`hopguard doctor`** | Automated pre-flight and live cutoff/connectivity diagnostics across local config, transports, and link health |
 | **3-Tab `ratatui` TUI** | `hopguard ui` (`top`) with 3 interactive views for tunnel health, pool/transports, forwards, and live events |

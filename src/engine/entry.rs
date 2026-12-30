@@ -29,6 +29,8 @@ use tokio::task::JoinHandle;
 const MAX_UDP_PEERS: usize = 4096;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 const PRE_AUTH_CONCURRENCY_LIMIT: usize = 256;
+/// Sessions probed at once to confirm that a transport is failing before leaving it.
+const FAILOVER_CONFIRM_PROBES: usize = 3;
 const FAILOVER_ALL_FAILED_COOLDOWN: Duration = Duration::from_secs(2);
 /// Must outlast Exit's worst case (6s DNS lookup + 10s connect) so clients get the real reason.
 const SOCKS5_UPSTREAM_STATUS_TIMEOUT: Duration = Duration::from_secs(18);
@@ -437,6 +439,53 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
             break;
         }
     }
+}
+
+/// Fails over only when the pool is exhausted, mostly unhealthy, or failing persistently.
+fn should_failover_after_probe_failure(
+    target_size: usize,
+    remaining_healthy: usize,
+    consecutive_failures: u32,
+    fail_threshold: u32,
+) -> bool {
+    if remaining_healthy == 0 {
+        return true;
+    }
+    if consecutive_failures < fail_threshold {
+        return false;
+    }
+    let target = target_size.max(1);
+    remaining_healthy * 2 <= target || consecutive_failures >= fail_threshold.saturating_mul(4)
+}
+
+/// Probes a few other sessions at once to tell a few bad sessions from a throttled transport.
+/// A throttled transport still accepts new sessions, so the pool looks full while no data flows.
+async fn rest_of_pool_is_failing(
+    pool: Option<&ActivePool>,
+    probe_cfg: &ProbeConfig,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> bool {
+    let Some(pool) = pool else {
+        return false;
+    };
+    let probes: Vec<_> = pool
+        .sessions
+        .iter()
+        .filter(|s| !s.mux.is_closed())
+        .take(FAILOVER_CONFIRM_PROBES)
+        .map(|s| probe_existing_mux(&s.mux, s.endpoint.kind, s.endpoint.port, probe_cfg))
+        .collect();
+    let sampled = probes.len();
+    let mut shutdown_wait = shutdown_rx.clone();
+    let results = tokio::select! {
+        _ = wait_shutdown(&mut shutdown_wait) => return false,
+        r = futures::future::join_all(probes) => r,
+    };
+    let failed = results
+        .iter()
+        .filter(|r| !matches!(r, Ok(res) if res.ok))
+        .count();
+    failed * 2 > sampled
 }
 
 fn retire_mux_client(mux: MuxClient, mut shutdown_rx: watch::Receiver<bool>) {
@@ -1825,7 +1874,14 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                                                         detail = %detail,
                                                         "sustained probe failed; retired session"
                                                     );
-                                                    if consecutive_failures >= cfg.probe.fail_threshold || remaining_healthy == 0 {
+                                                    if should_failover_after_probe_failure(
+                                                        cfg.pool.size.max(1),
+                                                        remaining_healthy,
+                                                        consecutive_failures,
+                                                        cfg.probe.fail_threshold,
+                                                    ) || (consecutive_failures >= cfg.probe.fail_threshold
+                                                        && rest_of_pool_is_failing(updated_pool.as_ref(), &cfg.probe, &shutdown_handle).await)
+                                                    {
                                                         Some(detail)
                                                     } else {
                                                         if let Some(ref p) = updated_pool {
@@ -1874,7 +1930,14 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                                                     error = %e,
                                                     "probe stream error; retired session"
                                                 );
-                                                if consecutive_failures >= cfg.probe.fail_threshold || remaining_healthy == 0 {
+                                                if should_failover_after_probe_failure(
+                                                    cfg.pool.size.max(1),
+                                                    remaining_healthy,
+                                                    consecutive_failures,
+                                                    cfg.probe.fail_threshold,
+                                                ) || (consecutive_failures >= cfg.probe.fail_threshold
+                                                    && rest_of_pool_is_failing(updated_pool.as_ref(), &cfg.probe, &shutdown_handle).await)
+                                                {
                                                     Some(e.to_string())
                                                 } else {
                                                     if let Some(ref p) = updated_pool {
@@ -2869,4 +2932,34 @@ async fn spawn_forward_rule(
         udp_addr,
         tasks,
     })
+}
+
+#[cfg(test)]
+mod failover_gate_tests {
+    use super::should_failover_after_probe_failure as gate;
+
+    #[test]
+    fn isolated_session_failure_does_not_fail_over_healthy_pool() {
+        assert!(!gate(16, 15, 1, 2));
+        assert!(!gate(16, 15, 2, 2));
+        assert!(!gate(16, 14, 2, 2));
+        assert!(!gate(16, 9, 2, 2));
+    }
+
+    #[test]
+    fn half_pool_loss_after_threshold_triggers_failover() {
+        assert!(!gate(16, 8, 1, 2));
+        assert!(gate(16, 8, 2, 2));
+        assert!(gate(16, 0, 0, 2));
+        assert!(gate(2, 1, 1, 1));
+        assert!(gate(1, 0, 0, 1));
+    }
+
+    #[test]
+    fn prolonged_failure_streak_fails_over_even_if_refills_succeed() {
+        assert!(!gate(16, 15, 7, 2));
+        assert!(gate(16, 15, 8, 2));
+        assert!(!gate(16, 15, 3, 1));
+        assert!(gate(16, 15, 4, 1));
+    }
 }

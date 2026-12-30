@@ -537,3 +537,117 @@ async fn dashboard_ignores_rebound_domains() {
         assert_eq!(refused, !trusted, "POST via {host}: {post}");
     }
 }
+
+/// Bytes a throttled tunnel connection still passes: enough to log in, too few for a probe.
+const THROTTLE_ALLOWANCE: usize = 1500;
+
+/// Relays tunnel connections to `exit_port`. Connections for which `throttled(index)` is true
+/// stay open but go silent after `THROTTLE_ALLOWANCE` more bytes, as a filtered path does.
+async fn throttling_relay(
+    exit_port: u16,
+    throttled: impl Fn(usize) -> bool + Clone + Send + Sync + 'static,
+) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut index = 0;
+        while let Ok((client, _)) = listener.accept().await {
+            let server = TcpStream::connect(("127.0.0.1", exit_port)).await.unwrap();
+            let (client_r, client_w) = client.into_split();
+            let (server_r, server_w) = server.into_split();
+            for (mut r, mut w) in [(client_r, server_w), (server_r, client_w)] {
+                let throttled = throttled.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut left = THROTTLE_ALLOWANCE;
+                    while let Ok(n @ 1..) = r.read(&mut buf).await {
+                        if throttled(index) {
+                            if n > left {
+                                std::future::pending::<()>().await;
+                            }
+                            left -= n;
+                        }
+                        if w.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            index += 1;
+        }
+    });
+    port
+}
+
+/// An Exit behind `throttling_relay` and an Entry with a pool of four sessions probed each second.
+async fn start_throttled_pair(
+    throttled: impl Fn(usize) -> bool + Clone + Send + Sync + 'static,
+) -> Pair {
+    let psk = generate_psk_hex();
+    let exit_cfg = cfg(Role::Exit, &psk, tcp_mux(0));
+    let exit = exit::start_exit(exit_cfg.clone()).await.unwrap();
+    let relay = throttling_relay(exit.bound_transports[0].port, throttled).await;
+    let mut entry_cfg = cfg(Role::Entry, &psk, tcp_mux(relay));
+    entry_cfg.pool.size = 4;
+    entry_cfg.probe = ProbeConfig {
+        interval_secs: 1,
+        frames: 8,
+        frame_size: 1024,
+        timeout_secs: 1,
+        fail_threshold: 2,
+    };
+    let entry = entry::start_entry(entry_cfg.clone()).await.unwrap();
+    within("full pool", async {
+        while entry.metrics.snapshot().await.pool_healthy < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    Pair {
+        exit,
+        entry,
+        exit_cfg,
+        entry_cfg,
+    }
+}
+
+/// A throttled path still accepts new sessions, so the pool refills and looks healthy. The node
+/// must leave it soon after `fail_threshold` failures, not after four times as many.
+#[tokio::test]
+async fn throttled_transport_with_a_full_pool_fails_over_quickly() {
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&on);
+    let pair = start_throttled_pair(move |_| flag.load(Ordering::Relaxed)).await;
+
+    on.store(true, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(9), async {
+        while pair
+            .entry
+            .metrics
+            .snapshot()
+            .await
+            .active_transport
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("still on the throttled transport");
+}
+
+/// Bad sessions are replaced one at a time while the rest of the pool keeps the transport.
+#[tokio::test]
+async fn a_few_bad_sessions_do_not_fail_over_a_healthy_pool() {
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&on);
+    let pair =
+        start_throttled_pair(move |i| (1..=2).contains(&i) && flag.load(Ordering::Relaxed)).await;
+
+    on.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let snap = pair.entry.metrics.snapshot().await;
+    assert_eq!(snap.failovers_total, 0, "events: {:?}", snap.recent_events);
+    assert_eq!(snap.pool_healthy, 4);
+    assert!(snap.probes_fail >= 1, "the bad sessions were never probed");
+}
